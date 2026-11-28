@@ -28,6 +28,9 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/faces", get(list_faces))
         .route("/api/faces/recluster", post(recluster_faces))
+        .route("/api/faces/rescan", post(rescan_faces))
+        .route("/api/faces/rescan/cancel", post(cancel_face_rescan))
+        .route("/api/faces/index-status", get(face_index_status))
         .route("/api/faces/{cluster_id}", get(get_face).patch(rename_face))
         .route("/api/faces/{cluster_id}/separate", post(separate_faces))
         .route("/api/faces/merge", post(merge_faces))
@@ -169,6 +172,36 @@ struct ReclusterResponse {
     faces_reclustered: usize,
     clusters: usize,
     preserved_clusters: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RescanResponse {
+    enqueued: u64,
+    deleted_observations: u64,
+    deleted_clusters: u64,
+    kept_people: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FaceIndexStatusResponse {
+    queued: i64,
+    running: i64,
+    retry_wait: i64,
+    completed: i64,
+    failed: i64,
+    unsupported: i64,
+    scanning: bool,
+    paused: bool,
+    faces: i64,
+    people: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelRescanResponse {
+    cancelled: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -614,6 +647,241 @@ async fn recluster_faces(
         clusters: assigned_clusters.len(),
         preserved_clusters,
     })))
+}
+
+const FACE_INDEXABLE_MIMES: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "image/x-icon",
+    "image/tiff",
+    "image/heic",
+    "image/heif",
+    "video/mp4",
+    "video/webm",
+    "video/quicktime",
+    "video/x-matroska",
+    "video/x-msvideo",
+    "video/ogg",
+    "video/mpeg",
+    "video/mp2t",
+    "video/x-flv",
+    "video/x-ms-wmv",
+    "video/3gpp",
+];
+
+async fn rescan_faces(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    headers: HeaderMap,
+) -> Result<Response, FaceError> {
+    if !require_csrf(&headers, &user, state.auth_settings) {
+        return Err(FaceError::Csrf);
+    }
+    let mut transaction = state.pool.begin().await.map_err(FaceError::Database)?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(user.id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(FaceError::Database)?;
+
+    // Drop every stored observation for this user's files, regardless of the
+    // recipe that produced it. This is the stale index being replaced.
+    let deleted_observations = sqlx::query(
+        "DELETE FROM face_observations AS observation \
+           USING file_versions AS version, drive_entries AS entry \
+          WHERE observation.file_version_id = version.id \
+            AND entry.id = version.file_id \
+            AND entry.owner_id = $1",
+    )
+    .bind(user.id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(FaceError::Database)?
+    .rows_affected();
+
+    // Unnamed groups are machine-generated guesses; named people survive with
+    // their anchor embeddings so re-scanned faces rejoin them automatically.
+    let deleted_clusters =
+        sqlx::query("DELETE FROM face_clusters WHERE owner_id = $1 AND label IS NULL")
+            .bind(user.id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(FaceError::Database)?
+            .rows_affected();
+    let kept_people: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM face_clusters WHERE owner_id = $1")
+            .bind(user.id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(FaceError::Database)?;
+
+    // Remove every earlier face job for this user (any state or recipe) so the
+    // rescan is not blocked by the uniqueness key or by stale queue entries.
+    sqlx::query(
+        "DELETE FROM media_index_jobs AS job \
+           USING file_versions AS version, drive_entries AS entry \
+          WHERE job.file_version_id = version.id \
+            AND entry.id = version.file_id \
+            AND entry.owner_id = $1 \
+            AND job.task = 'face_index'",
+    )
+    .bind(user.id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(FaceError::Database)?;
+
+    let enqueued = sqlx::query(
+        "INSERT INTO media_index_jobs (file_version_id, task, recipe_version) \
+         SELECT version.id, 'face_index', $2 \
+           FROM file_versions AS version \
+           JOIN files AS file ON file.current_version_id = version.id \
+           JOIN drive_entries AS entry ON entry.id = file.id \
+           JOIN storage_objects AS object ON object.id = version.storage_object_id \
+          WHERE entry.owner_id = $1 \
+            AND entry.deleted_at IS NULL \
+            AND object.state = 'ready' \
+            AND entry.id IN (SELECT photos_entry_ids(entry.owner_id)) \
+            AND object.mime_detected = ANY($3) \
+          ORDER BY version.created_at, version.id \
+         ON CONFLICT (file_version_id, task, recipe_version) DO NOTHING",
+    )
+    .bind(user.id)
+    .bind(crate::face_indexer::FACE_INDEX_RECIPE_VERSION)
+    .bind(FACE_INDEXABLE_MIMES)
+    .execute(&mut *transaction)
+    .await
+    .map_err(FaceError::Database)?
+    .rows_affected();
+
+    sqlx::query(
+        "INSERT INTO audit_events (event_type, actor_id, resource_id, details) \
+         VALUES ('face_index_rescan_started', $1, $2, jsonb_build_object('enqueued', $3, 'keptPeople', $4))",
+    )
+    .bind(user.id)
+    .bind(user.id)
+    .bind(i64::try_from(enqueued).unwrap_or(i64::MAX))
+    .bind(kept_people)
+    .execute(&mut *transaction)
+    .await
+    .map_err(FaceError::Database)?;
+    transaction.commit().await.map_err(FaceError::Database)?;
+
+    Ok(no_store(Json(RescanResponse {
+        enqueued,
+        deleted_observations,
+        deleted_clusters,
+        kept_people: u64::try_from(kept_people).unwrap_or(0),
+    })))
+}
+
+async fn cancel_face_rescan(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    headers: HeaderMap,
+) -> Result<Response, FaceError> {
+    if !require_csrf(&headers, &user, state.auth_settings) {
+        return Err(FaceError::Csrf);
+    }
+    // Running jobs are left untouched: the worker owns their lease and they
+    // finish quickly. Everything still waiting is removed.
+    let cancelled = sqlx::query(
+        "DELETE FROM media_index_jobs AS job \
+           USING file_versions AS version, drive_entries AS entry \
+          WHERE job.file_version_id = version.id \
+            AND entry.id = version.file_id \
+            AND entry.owner_id = $1 \
+            AND job.task = 'face_index' \
+            AND job.state IN ('queued', 'retry_wait')",
+    )
+    .bind(user.id)
+    .execute(&state.pool)
+    .await
+    .map_err(FaceError::Database)?
+    .rows_affected();
+    sqlx::query(
+        "INSERT INTO audit_events (event_type, actor_id, resource_id, details) \
+         VALUES ('face_index_rescan_cancelled', $1, $2, jsonb_build_object('cancelled', $3))",
+    )
+    .bind(user.id)
+    .bind(user.id)
+    .bind(i64::try_from(cancelled).unwrap_or(i64::MAX))
+    .execute(&state.pool)
+    .await
+    .map_err(FaceError::Database)?;
+    Ok(no_store(Json(CancelRescanResponse { cancelled })))
+}
+
+async fn face_index_status(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+) -> Result<Response, FaceError> {
+    #[derive(FromRow)]
+    struct StateCount {
+        state: String,
+        count: i64,
+    }
+    let rows = sqlx::query_as::<_, StateCount>(
+        "SELECT job.state, COUNT(*) AS count \
+           FROM media_index_jobs AS job \
+           JOIN file_versions AS version ON version.id = job.file_version_id \
+           JOIN drive_entries AS entry ON entry.id = version.file_id \
+          WHERE entry.owner_id = $1 AND job.task = 'face_index' \
+          GROUP BY job.state",
+    )
+    .bind(user.id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(FaceError::Database)?;
+    let mut status = FaceIndexStatusResponse {
+        queued: 0,
+        running: 0,
+        retry_wait: 0,
+        completed: 0,
+        failed: 0,
+        unsupported: 0,
+        scanning: false,
+        paused: false,
+        faces: 0,
+        people: 0,
+    };
+    for row in rows {
+        match row.state.as_str() {
+            "queued" => status.queued = row.count,
+            "running" => status.running = row.count,
+            "retry_wait" => status.retry_wait = row.count,
+            "completed" => status.completed = row.count,
+            "failed" => status.failed = row.count,
+            "unsupported" => status.unsupported = row.count,
+            _ => {}
+        }
+    }
+    status.scanning = status.queued + status.running + status.retry_wait > 0;
+    status.paused =
+        sqlx::query_scalar("SELECT paused FROM media_index_control WHERE singleton = TRUE")
+            .fetch_one(&state.pool)
+            .await
+            .map_err(FaceError::Database)?;
+    status.faces = sqlx::query_scalar(
+        "SELECT COUNT(*) \
+           FROM face_observations AS observation \
+           JOIN file_versions AS version ON version.id = observation.file_version_id \
+           JOIN drive_entries AS entry ON entry.id = version.file_id \
+          WHERE entry.owner_id = $1",
+    )
+    .bind(user.id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(FaceError::Database)?;
+    status.people = sqlx::query_scalar("SELECT COUNT(*) FROM face_clusters WHERE owner_id = $1")
+        .bind(user.id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(FaceError::Database)?;
+    Ok(no_store(Json(status)))
 }
 
 async fn rename_face(

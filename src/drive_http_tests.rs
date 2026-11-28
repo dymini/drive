@@ -915,6 +915,88 @@ async fn developer_api_keys_scope_upload_logs_and_independent_share_lifecycle() 
         "the prior misassignment must not survive reclustering"
     );
 
+    let rescan = send(
+        &app,
+        Method::POST,
+        "/api/faces/rescan",
+        Some(&session),
+        Some(&session.csrf_token),
+        None,
+    )
+    .await;
+    assert_eq!(rescan.status(), StatusCode::OK);
+    let rescan_body = response_json(rescan).await;
+    assert!(rescan_body["enqueued"].as_u64().unwrap() >= 1);
+    assert_eq!(rescan_body["keptPeople"], 1, "named Ada survives the reset");
+    let remaining_observations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM face_observations AS observation \
+           JOIN file_versions AS version ON version.id = observation.file_version_id \
+           JOIN drive_entries AS entry ON entry.id = version.file_id \
+          WHERE entry.owner_id = $1",
+    )
+    .bind(owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        remaining_observations, 0,
+        "rescan deletes the stale face index"
+    );
+    let queued_face_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_index_jobs AS job \
+          WHERE job.file_version_id = $1 AND job.task = 'face_index' \
+            AND job.recipe_version = $2 AND job.state = 'queued'",
+    )
+    .bind(photo_version)
+    .bind(crate::face_indexer::FACE_INDEX_RECIPE_VERSION)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        queued_face_jobs, 1,
+        "rescan enqueues the current recipe for Photos media"
+    );
+
+    let status_response = send(
+        &app,
+        Method::GET,
+        "/api/faces/index-status",
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status_response.status(), StatusCode::OK);
+    let status_body = response_json(status_response).await;
+    assert_eq!(status_body["scanning"], true);
+    assert!(status_body["queued"].as_i64().unwrap() >= 1);
+
+    let cancel = send(
+        &app,
+        Method::POST,
+        "/api/faces/rescan/cancel",
+        Some(&session),
+        Some(&session.csrf_token),
+        None,
+    )
+    .await;
+    assert_eq!(cancel.status(), StatusCode::OK);
+    assert!(response_json(cancel).await["cancelled"].as_u64().unwrap() >= 1);
+    let stopped = response_json(
+        send(
+            &app,
+            Method::GET,
+            "/api/faces/index-status",
+            Some(&session),
+            None,
+            None,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(stopped["scanning"], false);
+    assert_eq!(stopped["queued"], 0);
+
     let album_response = api_send(
         &app,
         Method::POST,

@@ -6,7 +6,7 @@ import { formatDate, formatSize, friendlyError } from '../format';
 import { nextSelection } from '../selection';
 import { uploadFile } from '../uploadFile';
 import type { PhotosTab } from '../route';
-import type { Album, FaceCluster, MediaItem } from '../types';
+import type { Album, FaceCluster, FaceIndexStatus, MediaItem } from '../types';
 import { AnchoredMenu, ContextMenu, type MenuItem } from './ContextMenu';
 import DestinationDialog from './DestinationDialog';
 import MediaViewer, { mediaKindFor, type ViewerItem } from './MediaViewer';
@@ -132,6 +132,8 @@ export default function PhotosPage({ tab, albumId, personId, fileId, onNavigate 
   const [uploading, setUploading] = useState('');
   const [compactDensity, setCompactDensity] = useState(() => window.localStorage.getItem('photos-density') === 'compact');
   const [railFaces, setRailFaces] = useState<FaceCluster[]>([]);
+  const [scanStatus, setScanStatus] = useState<FaceIndexStatus | null>(null);
+  const scanWasActive = useRef(false);
   const [destination, setDestination] = useState<Destination>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; ids: string[] } | null>(null);
   const anchor = useRef<string | null>(null);
@@ -320,6 +322,33 @@ export default function PhotosPage({ tab, albumId, personId, fileId, onNavigate 
     return () => controller.abort();
   }, [tab]);
 
+  useEffect(() => {
+    if (tab !== 'people') return;
+    let cancelled = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const status = await api.faceIndexStatus();
+        if (cancelled) return;
+        const finished = scanWasActive.current && !status.scanning;
+        setScanStatus(status);
+        if (finished) {
+          scanWasActive.current = false;
+          await refreshPeopleList().catch(() => undefined);
+          setNotice('Face scan finished.');
+        }
+      } catch {
+        if (!cancelled) setScanStatus(null);
+      }
+      if (!cancelled) timer = window.setTimeout(() => void poll(), 3000);
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tab]);
+
   const groups = useMemo(() => groupByDay(items), [items]);
   const viewerItems = useMemo(() => items.map(toViewerItem), [items]);
   const viewerIndex = fileId ? viewerItems.findIndex((item) => item.id === fileId) : -1;
@@ -438,6 +467,46 @@ export default function PhotosPage({ tab, albumId, personId, fileId, onNavigate 
       setFaceOffset(page.nextOffset);
       setLabelDrafts(Object.fromEntries(page.clusters.map((cluster) => [cluster.id, cluster.label || ''])));
       setNotice(`Merged into “${name}”.`);
+    } catch (cause) {
+      setError(friendlyError(cause));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function refreshPeopleList() {
+    const page = await api.faceClusters(0, undefined, faceListFilter());
+    setFaces(page.clusters);
+    setFaceOffset(page.nextOffset);
+    setLabelDrafts(Object.fromEntries(page.clusters.map((cluster) => [cluster.id, cluster.label || ''])));
+  }
+
+  async function rescanFaces() {
+    if (busy) return;
+    if (!window.confirm('Delete the current face index and scan every photo and video in Photos again with the latest pipeline? People you named are kept and matched again automatically; all other groups are rebuilt.')) return;
+    setBusy('rescan');
+    setError('');
+    try {
+      const result = await api.rescanFaces();
+      const status = await api.faceIndexStatus().catch(() => null);
+      setScanStatus(status);
+      scanWasActive.current = true;
+      setNotice(`Scanning ${result.enqueued} items for faces. Named people kept: ${result.keptPeople}.`);
+    } catch (cause) {
+      setError(friendlyError(cause));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function cancelRescan() {
+    if (busy) return;
+    setBusy('cancel-rescan');
+    try {
+      const result = await api.cancelFaceRescan();
+      const status = await api.faceIndexStatus().catch(() => null);
+      setScanStatus(status);
+      setNotice(`Stopped the face scan (${result.cancelled} waiting items removed).`);
     } catch (cause) {
       setError(friendlyError(cause));
     } finally {
@@ -753,7 +822,13 @@ export default function PhotosPage({ tab, albumId, personId, fileId, onNavigate 
             <button className="batch-action people-recluster" type="button" disabled={busy === 'recluster'} onClick={() => void reclusterPeople()}>
               {busy === 'recluster' ? 'Regrouping…' : 'Regroup people'}
             </button>
+            <button className="batch-action people-rescan" type="button" disabled={busy === 'rescan' || (scanStatus?.scanning ?? false)} onClick={() => void rescanFaces()}>
+              {busy === 'rescan' ? 'Starting…' : scanStatus?.scanning ? 'Scanning…' : 'Rescan faces'}
+            </button>
           </div>
+          {scanStatus && (scanStatus.scanning || scanWasActive.current) && (
+            <FaceScanProgress status={scanStatus} busy={busy} onCancel={() => void cancelRescan()} />
+          )}
           {faceSelection.length > 0 && (
             <div className="batch-bar" role="toolbar" aria-label="People actions">
               <strong>{faceSelection.length} selected</strong>
@@ -1050,6 +1125,24 @@ export default function PhotosPage({ tab, albumId, personId, fileId, onNavigate 
         />
       )}
     </section>
+  );
+}
+
+function FaceScanProgress({ status, busy, onCancel }: { status: FaceIndexStatus; busy: string; onCancel: () => void }) {
+  const done = status.completed + status.failed + status.unsupported;
+  const total = done + status.queued + status.running + status.retryWait;
+  const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+  return (
+    <div className="face-scan-progress" role="status">
+      <div className="face-scan-progress-info">
+        <strong>Scanning faces</strong>
+        <span>{done} of {total} items{status.failed + status.unsupported > 0 ? ` · ${status.failed + status.unsupported} skipped` : ''}{status.paused ? ' · indexing is paused in settings' : ''}</span>
+      </div>
+      <div className="face-scan-bar" aria-hidden="true"><span style={{ width: `${percent}%` }} /></div>
+      <button className="batch-action" type="button" disabled={busy === 'cancel-rescan'} onClick={onCancel}>
+        {busy === 'cancel-rescan' ? 'Stopping…' : 'Stop scan'}
+      </button>
+    </div>
   );
 }
 

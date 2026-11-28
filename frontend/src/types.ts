@@ -100,6 +100,19 @@ export type FaceCluster = {
   updatedAt: string;
 };
 
+export type FaceIndexStatus = {
+  queued: number;
+  running: number;
+  retryWait: number;
+  completed: number;
+  failed: number;
+  unsupported: number;
+  scanning: boolean;
+  paused: boolean;
+  faces: number;
+  people: number;
+};
+
 export type FaceClusterPage = {
   clusters: FaceCluster[];
   limit: number;

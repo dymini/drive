@@ -27,7 +27,8 @@ import type {
   TeamMemberSummary,
   TeamSummary,
   UploadCreated,
-  User
+  User,
+  FaceIndexStatus
 } from './types';
 
 export class ApiError extends Error {
@@ -501,6 +502,19 @@ export const api = {
       csrf: true,
       cache: 'no-store'
     }),
+  rescanFaces: () =>
+    request<{ enqueued: number; deletedObservations: number; deletedClusters: number; keptPeople: number }>(
+      '/api/faces/rescan',
+      { method: 'POST', csrf: true, cache: 'no-store' }
+    ),
+  cancelFaceRescan: () =>
+    request<{ cancelled: number }>('/api/faces/rescan/cancel', {
+      method: 'POST',
+      csrf: true,
+      cache: 'no-store'
+    }),
+  faceIndexStatus: (signal?: AbortSignal) =>
+    request<FaceIndexStatus>('/api/faces/index-status', { signal, cache: 'no-store' }),
   reclusterFaces: () =>
     request<{ facesReclustered: number; clusters: number; preservedClusters: number }>(
       '/api/faces/recluster',
