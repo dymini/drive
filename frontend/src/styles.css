@@ -2520,3 +2520,23 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .face-scan-progress { flex-wrap: wrap; }
   .face-scan-bar { flex-basis: 100%; order: 3; }
 }
+
+.media-index-face { margin-top: 8px; padding: 12px; background: #f6faf7; border: 1px solid #e0ece4; border-radius: 9px; }
+.media-index-face-head { display: flex; align-items: flex-start; gap: 9px; }
+.media-index-face-icon { display: inline-flex; width: 28px; height: 28px; flex: 0 0 auto; align-items: center; justify-content: center; color: #3c7a5c; background: #e6f1ea; border-radius: 8px; }
+.media-index-face-titles { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 2px; }
+.media-index-face-titles strong { color: #2a4636; font-size: 11px; font-weight: 650; }
+.media-index-face-titles span { color: #7d8a84; font-size: 9px; line-height: 1.45; }
+.media-index-face-state { flex: 0 0 auto; align-self: center; padding: 3px 8px; color: #73817a; background: #eef2ef; border-radius: 999px; font-size: 8px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.media-index-face-state.is-scanning { color: #2f6a4d; background: #ddefe4; }
+.media-index-face-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.media-index-face-stats > div { display: flex; min-width: 0; flex-direction: column; gap: 4px; padding: 8px 10px; background: #fbfdfb; border: 1px solid #e8efeb; border-radius: 8px; }
+.media-index-face-stats span { overflow: hidden; color: #84908e; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.media-index-face-stats strong { color: #2a3b3a; font-size: 14px; font-variant-numeric: tabular-nums; font-weight: 650; }
+.media-index-face-progress { margin-top: 10px; }
+.media-index-face-progress-labels { display: flex; justify-content: space-between; gap: 10px; color: #5f7169; font-size: 9px; font-variant-numeric: tabular-nums; }
+.media-index-face-track { height: 6px; margin-top: 5px; overflow: hidden; background: #e4ede7; border-radius: 999px; }
+.media-index-face-track > div { height: 100%; background: linear-gradient(90deg, #57a37e, #3c8262); border-radius: inherit; transition: width .5s ease; }
+.media-index-face-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+.media-index-face-actions .button { min-height: 33px; padding: 0 10px; font-size: 10px; }
+.media-index-face-hint { margin: 8px 0 0; color: #87938c; font-size: 9px; line-height: 1.5; }

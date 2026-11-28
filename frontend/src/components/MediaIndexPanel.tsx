@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { Activity, Pause, Play, RotateCcw, X } from 'lucide-react';
+import { Activity, Pause, Play, RotateCcw, ScanFace, Square, X } from 'lucide-react';
 import { api, type MediaIndexJob, type MediaIndexStatus } from '../api';
 import { formatSize, friendlyError } from '../format';
 import { useI18n } from '../i18n';
+import type { FaceIndexStatus } from '../types';
 
 export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
   const { t } = useI18n();
@@ -14,7 +15,9 @@ export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
   const [reloadKey, setReloadKey] = useState(0);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [faceStatus, setFaceStatus] = useState<FaceIndexStatus | null>(null);
   const activeRequests = useRef<Set<AbortController>>(new Set());
+  const faceScanningRef = useRef(false);
 
   function mediaStageLabel(stage: string | null): string {
     const keys: Record<string, Parameters<typeof t>[0]> = {
@@ -88,6 +91,63 @@ export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
     };
   }, [reloadKey, olderJobs.length]);
 
+  useEffect(() => {
+    let closed = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      const controller = new AbortController();
+      activeRequests.current.add(controller);
+      try {
+        const result = await api.faceIndexStatus(controller.signal);
+        if (!closed) {
+          setFaceStatus(result);
+          faceScanningRef.current = result.scanning;
+        }
+      } catch {
+        // Face scan status is supplementary; the main indexing status surfaces outages.
+      } finally {
+        activeRequests.current.delete(controller);
+        if (!closed) timer = window.setTimeout(() => void poll(), faceScanningRef.current ? 3000 : 15000);
+      }
+    };
+    void poll();
+    return () => {
+      closed = true;
+      if (timer != null) window.clearTimeout(timer);
+    };
+  }, [reloadKey]);
+
+  async function runFaceAction(action: 'rescan' | 'cancel') {
+    if (action === 'rescan' && !window.confirm(t('media.face_rescan_confirm'))) return;
+    const key = 'face-' + action;
+    const controller = new AbortController();
+    activeRequests.current.add(controller);
+    setBusyAction(key);
+    setError('');
+    setNotice('');
+    try {
+      if (action === 'rescan') {
+        const result = await api.rescanFaces();
+        if (!controller.signal.aborted) {
+          faceScanningRef.current = true;
+          setNotice(t('media.face_rescan_started', { count: result.enqueued, people: result.keptPeople }));
+        }
+      } else {
+        const result = await api.cancelFaceRescan();
+        if (!controller.signal.aborted) {
+          faceScanningRef.current = false;
+          setNotice(t('media.face_scan_stopped', { count: result.cancelled }));
+        }
+      }
+      if (!controller.signal.aborted) setReloadKey((value) => value + 1);
+    } catch (cause: unknown) {
+      if (!controller.signal.aborted) setError(friendlyError(cause));
+    } finally {
+      activeRequests.current.delete(controller);
+      if (!controller.signal.aborted) setBusyAction(null);
+    }
+  }
+
   async function runAction(action: 'pause' | 'resume' | 'retry' | 'retry-all', jobId?: number) {
     const key = jobId == null ? action : 'retry-' + jobId;
     const controller = new AbortController();
@@ -140,6 +200,9 @@ export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const faceDone = faceStatus ? faceStatus.completed + faceStatus.failed + faceStatus.unsupported : 0;
+  const faceTotal = faceStatus ? faceDone + faceStatus.queued + faceStatus.running + faceStatus.retryWait : 0;
+  const facePercent = faceTotal > 0 ? Math.min(100, Math.round((faceDone / faceTotal) * 100)) : 0;
   const allJobs = status ? [...status.jobs, ...olderJobs] : olderJobs;
   const failedJobs = allJobs.filter((job) => job.state === 'failed');
   const visibleFailures = failedJobs.slice(0, 4);
@@ -202,6 +265,64 @@ export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
             <div><span>{t('media.bytes_pending')}</span><strong>{formatSize(status.pendingBytes)}</strong></div>
             <div><span>{t('media.bytes_active')}</span><strong>{formatSize(status.processedBytes)}</strong></div>
           </div>
+
+          {faceStatus ? (
+            <div className="media-index-face" aria-label={t('media.face_title')}>
+              <div className="media-index-face-head">
+                <span className="media-index-face-icon"><ScanFace size={16} /></span>
+                <div className="media-index-face-titles">
+                  <strong>{t('media.face_title')}</strong>
+                  <span>{t('media.face_subtitle')}</span>
+                </div>
+                <span className={'media-index-face-state' + (faceStatus.scanning ? ' is-scanning' : '')} role="status">
+                  {t(faceStatus.scanning ? 'media.face_scanning' : 'media.face_scan_idle')}
+                </span>
+              </div>
+
+              <div className="media-index-face-stats">
+                <div><span>{t('media.face_indexed')}</span><strong>{faceStatus.faces}</strong></div>
+                <div><span>{t('media.face_people')}</span><strong>{faceStatus.people}</strong></div>
+              </div>
+
+              {faceStatus.scanning ? (
+                <div className="media-index-face-progress">
+                  <div className="media-index-face-progress-labels">
+                    <span>{t('media.face_scan_progress', { done: faceDone, total: faceTotal })}</span>
+                    <span>
+                      {faceStatus.failed + faceStatus.unsupported > 0 ? t('media.face_scan_skipped', { count: faceStatus.failed + faceStatus.unsupported }) + ' · ' : ''}
+                      {facePercent}%
+                      {faceStatus.paused ? ' · ' + t('media.face_scan_paused_hint') : ''}
+                    </span>
+                  </div>
+                  <div className="media-index-face-track" role="progressbar" aria-valuenow={facePercent} aria-valuemin={0} aria-valuemax={100}>
+                    <div style={{ width: facePercent + '%' }} />
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="media-index-face-actions">
+                <button
+                  className="button button-secondary"
+                  type="button"
+                  disabled={busyAction != null || faceStatus.scanning}
+                  onClick={() => void runFaceAction('rescan')}
+                >
+                  <ScanFace size={15} /> {busyAction === 'face-rescan' ? t('media.face_rescan_starting') : t('media.face_rescan')}
+                </button>
+                {faceStatus.scanning ? (
+                  <button
+                    className="button button-secondary"
+                    type="button"
+                    disabled={busyAction != null}
+                    onClick={() => void runFaceAction('cancel')}
+                  >
+                    <Square size={13} /> {busyAction === 'face-cancel' ? t('media.face_stopping') : t('media.face_stop')}
+                  </button>
+                ) : null}
+              </div>
+              {!faceStatus.scanning ? <p className="media-index-face-hint">{t('media.face_up_to_date')}</p> : null}
+            </div>
+          ) : null}
 
           {status.taskMetrics?.length ? (
             <div className="media-index-task-metrics" aria-label={t('media.tasks_label')}>
