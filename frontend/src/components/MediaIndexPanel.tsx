@@ -355,6 +355,17 @@ export default function MediaIndexPanel({ onClose }: { onClose: () => void }) {
 
           <div className="media-index-failures">
             <div className="media-index-subhead"><strong>{t('media.recent_failures')}</strong><span>{t('media.total', { count: counts?.failed ?? 0 })}</span></div>
+            {status.failureBreakdown?.length ? (
+              <ul className="media-index-breakdown" aria-label={t('media.breakdown_title')}>
+                {status.failureBreakdown.map((row) => (
+                  <li key={(row.errorCode ?? 'none') + ':' + (row.mime ?? 'none')}>
+                    <strong>{row.count}×</strong>
+                    <span className="media-index-breakdown-mime">{row.mime ?? t('media.breakdown_unknown_mime')}</span>
+                    <span className="media-index-breakdown-error">{mediaFailureLabel(row.errorCode)}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             {visibleFailures.length ? (
               <ul>
                 {visibleFailures.map((job) => (

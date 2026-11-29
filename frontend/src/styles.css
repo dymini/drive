@@ -2540,3 +2540,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .media-index-face-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
 .media-index-face-actions .button { min-height: 33px; padding: 0 10px; font-size: 10px; }
 .media-index-face-hint { margin: 8px 0 0; color: #87938c; font-size: 9px; line-height: 1.5; }
+
+.media-index-breakdown { display: grid; gap: 4px; margin: 8px 0 0; padding: 0; list-style: none; }
+.media-index-breakdown li { display: flex; min-width: 0; align-items: baseline; gap: 7px; padding: 6px 9px; background: #faf9f7; border: 1px solid #f0ece6; border-radius: 7px; font-size: 9px; }
+.media-index-breakdown li strong { flex: 0 0 auto; color: #8a5a3c; font-variant-numeric: tabular-nums; font-weight: 650; }
+.media-index-breakdown-mime { flex: 0 1 auto; overflow: hidden; color: #4c5a57; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.media-index-breakdown-error { flex: 1 1 auto; overflow: hidden; color: #97a09c; text-align: right; text-overflow: ellipsis; white-space: nowrap; }

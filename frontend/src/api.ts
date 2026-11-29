@@ -126,10 +126,17 @@ export type GoogleDriveFolderPage = {
   folders: Array<{ id: string; name: string }>;
 };
 
+export type MediaIndexFailureBreakdown = {
+  errorCode: string | null;
+  mime: string | null;
+  count: number;
+};
+
 export type MediaIndexStatus = {
   previewStorageAvailable: boolean;
   paused: boolean;
   counts: MediaIndexCounts;
+  failureBreakdown: MediaIndexFailureBreakdown[];
   taskMetrics: Array<{
     task: string;
     counts: MediaIndexCounts;

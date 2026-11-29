@@ -85,6 +85,7 @@ struct StatusResponse {
     paused: bool,
     counts: StatusCounts,
     task_metrics: Vec<TaskMetrics>,
+    failure_breakdown: Vec<FailureBreakdown>,
     pending_bytes: i64,
     processed_bytes: i64,
     jobs: Vec<JobSummary>,
@@ -134,6 +135,21 @@ struct TaskAggregate {
     failed: i64,
     pending_bytes: Option<i64>,
     processed_bytes: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FailureBreakdown {
+    error_code: Option<&'static str>,
+    mime: Option<String>,
+    count: i64,
+}
+
+#[derive(FromRow)]
+struct FailureBreakdownRow {
+    error_code: Option<String>,
+    mime_detected: Option<String>,
+    count: i64,
 }
 
 #[derive(Serialize)]
@@ -230,6 +246,27 @@ async fn status(
     .fetch_all(&state.pool)
     .await
     .map_err(AdminError::Database)?;
+    let failure_breakdown = sqlx::query_as::<_, FailureBreakdownRow>(
+        "SELECT job.error_code, object.mime_detected, COUNT(*)::BIGINT AS count \
+           FROM media_index_jobs AS job \
+           JOIN file_versions AS version ON version.id = job.file_version_id \
+           JOIN storage_objects AS object ON object.id = version.storage_object_id \
+          WHERE job.task IN ('image_preview', 'video_thumbnail', 'video_preview', 'face_index') \
+            AND job.state IN ('failed', 'unsupported') \
+          GROUP BY job.error_code, object.mime_detected \
+          ORDER BY count DESC, job.error_code, object.mime_detected LIMIT 12",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(AdminError::Database)?;
+    let failure_breakdown = failure_breakdown
+        .into_iter()
+        .map(|row| FailureBreakdown {
+            error_code: sanitize_error_code(row.error_code.as_deref()),
+            mime: row.mime_detected,
+            count: row.count,
+        })
+        .collect();
     let mut jobs = sqlx::query_as::<_, JobSummaryRow>(
         "SELECT job.id, version.file_id, entry.name AS file_name, job.task, job.state, job.attempts, \
                 job.current_stage, job.processed_bytes, version.size_bytes AS total_bytes, \
@@ -280,6 +317,7 @@ async fn status(
             retry_wait: aggregate.retry_wait,
             failed: aggregate.failed,
         },
+        failure_breakdown,
         task_metrics: task_metrics
             .into_iter()
             .map(|task| TaskMetrics {
@@ -369,7 +407,8 @@ async fn retry_failed(
             SET state = 'queued', attempts = 0, available_at = now(), lease_expires_at = NULL, \
                 current_stage = NULL, processed_bytes = 0, error_code = NULL, \
                 last_error_at = NULL, completed_at = NULL, updated_at = now() \
-          WHERE task IN ('image_preview', 'video_thumbnail', 'video_preview', 'face_index') AND state = 'failed' \
+          WHERE task IN ('image_preview', 'video_thumbnail', 'video_preview', 'face_index') \
+            AND state IN ('failed', 'unsupported') \
             AND ($1::BIGINT IS NULL OR id = $1)",
     )
     .bind(request.job_id)
