@@ -2092,6 +2092,8 @@ fn safe_preview_mime(mime: &str) -> Option<&'static str> {
         "image/bmp" => Some("image/bmp"),
         "image/x-icon" => Some("image/x-icon"),
         "image/tiff" => Some("image/tiff"),
+        "image/jxl" => Some("image/jxl"),
+        "image/x-raw" => Some("image/x-raw"),
         "image/heic" => Some("image/heic"),
         "image/heif" => Some("image/heif"),
         "video/mp4" => Some("video/mp4"),
@@ -2134,6 +2136,26 @@ pub(crate) fn sniff_media_type(header: &[u8]) -> Option<&'static str> {
     }
     if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
         return Some("image/webp");
+    }
+    if header.starts_with(&[0xff, 0x0a])
+        || header.starts_with(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ])
+    {
+        return Some("image/jxl");
+    }
+    if (header.starts_with(&[b'I', b'I', 0x2a, 0x00]) && header.get(8..12) == Some(b"CR\x02\x00"))
+        || (header.get(4..8).is_some_and(|brand| brand == b"ftyp")
+            && header.windows(4).any(|brand| brand == b"crx "))
+        || header.starts_with(b"IIRO")
+        || header.starts_with(b"IIRS")
+        || header.starts_with(&[b'I', b'I', 0x55, 0x00])
+        || header.starts_with(b"FUJIFILMCCD-RAW")
+    {
+        // Canon CR2/CR3, Olympus ORF, Panasonic RW2 and Fuji RAF are raw sensor
+        // files; other TIFF-container raw formats (NEF/ARW/DNG/…) keep the
+        // image/tiff type and are detected by content at indexing time instead.
+        return Some("image/x-raw");
     }
     if header.starts_with(b"BM") {
         return Some("image/bmp");
@@ -2253,6 +2275,8 @@ fn is_indexable_image_mime(mime_type: Option<&str>) -> bool {
                 | "image/bmp"
                 | "image/x-icon"
                 | "image/tiff"
+                | "image/jxl"
+                | "image/x-raw"
                 | "image/heic"
                 | "image/heif"
         )
@@ -2439,6 +2463,14 @@ mod media_type_tests {
             (b"\x00\x00\x01\x00rest", "image/x-icon"),
             (b"II*\x00rest", "image/tiff"),
             (b"MM\x00*rest", "image/tiff"),
+            (b"II*\x00xxxxCR\x02\x00rest", "image/x-raw"),
+            (b"II*\x00xxxxCRxcrest", "image/tiff"),
+            (b"\x00\x00\x00\x18ftypcrx rest", "image/x-raw"),
+            (b"IIROxxxxrest", "image/x-raw"),
+            (b"IIU\x00rest", "image/x-raw"),
+            (b"FUJIFILMCCD-RAWrest", "image/x-raw"),
+            (b"\xff\x0arest", "image/jxl"),
+            (b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0arest", "image/jxl"),
             (b"\x00\x00\x00\x18ftypavifrest", "image/avif"),
             (b"\x00\x00\x00\x18ftypheicrest", "image/heic"),
             (b"\x00\x00\x00\x18ftypmif1rest", "image/heif"),
@@ -2477,6 +2509,8 @@ mod media_type_tests {
             "image/bmp",
             "image/x-icon",
             "image/tiff",
+            "image/jxl",
+            "image/x-raw",
             "image/heic",
             "image/heif",
         ] {

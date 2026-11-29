@@ -658,6 +658,8 @@ const FACE_INDEXABLE_MIMES: &[&str] = &[
     "image/bmp",
     "image/x-icon",
     "image/tiff",
+    "image/jxl",
+    "image/x-raw",
     "image/heic",
     "image/heif",
     "video/mp4",

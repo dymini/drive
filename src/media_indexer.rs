@@ -289,7 +289,7 @@ async fn backfill_batch(pool: &PgPool) -> Result<(), sqlx::Error> {
                  WHEN object.mime_detected IN \
                      ('image/jpeg', 'image/png', 'image/webp', 'image/gif', \
                       'image/avif', 'image/bmp', 'image/x-icon', 'image/tiff', \
-                      'image/heic', 'image/heif') \
+                      'image/jxl', 'image/x-raw', 'image/heic', 'image/heif') \
                  THEN 'image_preview' ELSE 'video_thumbnail' END, 1 \
            FROM file_versions AS version \
            JOIN files AS file ON file.current_version_id = version.id \
@@ -301,7 +301,7 @@ async fn backfill_batch(pool: &PgPool) -> Result<(), sqlx::Error> {
              AND object.mime_detected IN \
                  ('image/jpeg', 'image/png', 'image/webp', 'image/gif', \
                   'image/avif', 'image/bmp', 'image/x-icon', 'image/tiff', \
-                  'image/heic', 'image/heif', \
+                  'image/jxl', 'image/x-raw', 'image/heic', 'image/heif', \
                   'video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska', \
                   'video/x-msvideo', 'video/ogg', 'video/mpeg', 'video/mp2t', \
                   'video/x-flv', 'video/x-ms-wmv', 'video/3gpp') \
@@ -312,7 +312,7 @@ async fn backfill_batch(pool: &PgPool) -> Result<(), sqlx::Error> {
                         WHEN object.mime_detected IN \
                             ('image/jpeg', 'image/png', 'image/webp', 'image/gif', \
                              'image/avif', 'image/bmp', 'image/x-icon', 'image/tiff', \
-                             'image/heic', 'image/heif') \
+                             'image/jxl', 'image/x-raw', 'image/heic', 'image/heif') \
                         THEN 'image_preview' ELSE 'video_thumbnail' END \
                     AND existing.recipe_version = 1 \
             ) \
@@ -362,7 +362,7 @@ async fn backfill_batch(pool: &PgPool) -> Result<(), sqlx::Error> {
             AND object.mime_detected IN ( \
                 'image/jpeg', 'image/png', 'image/gif', 'image/webp', \
                 'image/avif', 'image/bmp', 'image/x-icon', 'image/tiff', \
-                'image/heic', 'image/heif', \
+                'image/jxl', 'image/x-raw', 'image/heic', 'image/heif', \
                  'video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska', \
                  'video/x-msvideo', 'video/ogg', 'video/mpeg', 'video/mp2t', \
                  'video/x-flv', 'video/x-ms-wmv', 'video/3gpp' \
@@ -1358,7 +1358,81 @@ async fn record_failure(
     Ok(())
 }
 
+// libraw's identifier exits zero either way, so classification reads its
+// output: non-camera input prints "Cannot decode", raw input prints
+// "<path> is a <camera> image".
+async fn is_camera_raw(input: &Path) -> bool {
+    let Some(input) = input.to_str() else {
+        return false;
+    };
+    let output = timeout(
+        TOOL_TIMEOUT.min(Duration::from_secs(15)),
+        Command::new("raw-identify")
+            .arg(input)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+    output
+        .ok()
+        .and_then(Result::ok)
+        .filter(|result| result.status.success())
+        .and_then(|result| String::from_utf8(result.stdout).ok())
+        .is_some_and(|stdout| stdout.contains(" is a ") && !stdout.contains("Cannot decode"))
+}
+
+// Camera raw files (CR2/NEF/ARW/DNG/…) are TIFF-family containers that vips
+// cannot demosaic. Decode the bayer data with libraw at half size — still far
+// beyond the 1920px viewer edge — then scale the intermediate TIFF through the
+// regular raster path.
+async fn thumbnail_raw_to_png(input: &Path, output: &Path, side: u32) -> Result<(), ToolError> {
+    let input_str = input.to_str().ok_or(ToolError::InvalidOutput)?;
+    let intermediate = PathBuf::from(format!("{}.tiff", input.display()));
+    let decode = timeout(
+        TOOL_TIMEOUT,
+        Command::new("dcraw_emu")
+            .args(["-h", "-w", "-T", input_str])
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| ToolError::TimedOut)?
+    .map_err(|_| ToolError::Failed)?;
+    if !decode.success() {
+        return Err(ToolError::Failed);
+    }
+    let intermediate_exists = tokio_fs::metadata(&intermediate)
+        .await
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+    if !intermediate_exists {
+        return Err(ToolError::Failed);
+    }
+    let scaled = thumbnail_raster_to_png(&intermediate, output, side, "image/tiff").await;
+    let _ = tokio_fs::remove_file(&intermediate).await;
+    scaled
+}
+
 async fn thumbnail_to_png(
+    input: &Path,
+    output: &Path,
+    side: u32,
+    mime: &str,
+) -> Result<(), ToolError> {
+    // CR2/CR3 sniff as image/x-raw outright; other TIFF-container raw formats
+    // (NEF/ARW/DNG/ORF/RW2/RAF) arrive as image/tiff and are identified by
+    // content here, before vips produces a broken or thumbnail-grade decode.
+    if matches!(mime, "image/x-raw" | "image/tiff") && is_camera_raw(input).await {
+        return thumbnail_raw_to_png(input, output, side).await;
+    }
+    thumbnail_raster_to_png(input, output, side, mime).await
+}
+
+async fn thumbnail_raster_to_png(
     input: &Path,
     output: &Path,
     side: u32,
@@ -1844,6 +1918,22 @@ fn matches_magic(mime: &str, prefix: &[u8]) -> bool {
             prefix.starts_with(&[b'I', b'I', 0x2a, 0x00])
                 || prefix.starts_with(&[b'M', b'M', 0x00, 0x2a])
         }
+        "image/jxl" => {
+            prefix.starts_with(&[0xff, 0x0a])
+                || prefix.starts_with(&[
+                    0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+                ])
+        }
+        "image/x-raw" => {
+            (prefix.starts_with(&[b'I', b'I', 0x2a, 0x00])
+                && prefix.get(8..12) == Some(b"CR\x02\x00"))
+                || (prefix.get(4..8) == Some(b"ftyp")
+                    && prefix.windows(4).any(|value| value == b"crx "))
+                || prefix.starts_with(b"IIRO")
+                || prefix.starts_with(b"IIRS")
+                || prefix.starts_with(&[b'I', b'I', 0x55, 0x00])
+                || prefix.starts_with(b"FUJIFILMCCD-RAW")
+        }
         "image/heic" | "image/heif" => {
             prefix.get(4..8) == Some(b"ftyp")
                 && prefix.windows(4).any(|value| {
@@ -1912,6 +2002,8 @@ fn supports_image_mime(mime: &str) -> bool {
             | "image/bmp"
             | "image/x-icon"
             | "image/tiff"
+            | "image/jxl"
+            | "image/x-raw"
             | "image/heic"
             | "image/heif"
     )
@@ -1948,6 +2040,8 @@ fn media_extension(mime: &str) -> Option<&'static str> {
         "image/bmp" => Some("bmp"),
         "image/x-icon" => Some("ico"),
         "image/tiff" => Some("tiff"),
+        "image/jxl" => Some("jxl"),
+        "image/x-raw" => Some("raw"),
         "image/heic" => Some("heic"),
         "image/heif" => Some("heif"),
         "video/mp4" => Some("mp4"),
@@ -2116,6 +2210,8 @@ mod tests {
             "image/bmp",
             "image/x-icon",
             "image/tiff",
+            "image/jxl",
+            "image/x-raw",
             "image/heic",
             "image/heif",
         ] {
