@@ -14,19 +14,54 @@ import vps  # noqa: E402
 class VpsUpdaterTests(unittest.TestCase):
     def test_apply_release_tag_updates_service_tags(self):
         images = {
-            'app': 'ghcr.io/vantanminh/my-drive:latest',
-            'document-preview': 'ghcr.io/vantanminh/my-drive-document-preview:latest',
-            'media-indexer': 'ghcr.io/vantanminh/my-drive-indexer:sha-abcdef1',
+            'app': 'ghcr.io/dymini/drive:latest',
+            'document-preview': 'ghcr.io/dymini/drive-document-preview:latest',
+            'media-indexer': 'ghcr.io/dymini/drive-indexer:sha-abcdef1',
         }
         tagged = vps.apply_release_tag(images, 'v0.1.3')
-        self.assertEqual(tagged['app'], 'ghcr.io/vantanminh/my-drive:v0.1.3')
-        self.assertEqual(tagged['document-preview'], 'ghcr.io/vantanminh/my-drive-document-preview:v0.1.3')
-        self.assertEqual(tagged['media-indexer'], 'ghcr.io/vantanminh/my-drive-indexer:v0.1.3')
+        self.assertEqual(tagged['app'], 'ghcr.io/dymini/drive:v0.1.3')
+        self.assertEqual(tagged['document-preview'], 'ghcr.io/dymini/drive-document-preview:v0.1.3')
+        self.assertEqual(tagged['media-indexer'], 'ghcr.io/dymini/drive-indexer:v0.1.3')
 
         with self.assertRaises(ValueError):
             vps.apply_release_tag(images, 'latest')
         with self.assertRaises(ValueError):
-            vps.apply_release_tag({'app': 'ghcr.io/vantanminh/my-drive@sha256:' + 'a' * 64}, 'v0.1.3')
+            vps.apply_release_tag({'app': 'ghcr.io/dymini/drive@sha256:' + 'a' * 64}, 'v0.1.3')
+
+    def test_canonical_official_images_migrates_only_legacy_official_namespace(self):
+        legacy = {
+            'app': 'ghcr.io/vantanminh/my-drive:latest',
+            'document-preview': 'ghcr.io/vantanminh/my-drive-document-preview:v0.1.3',
+            'media-indexer': 'ghcr.io/vantanminh/my-drive-indexer:sha-abcdef1',
+            'smb': 'ghcr.io/vantanminh/my-drive-smb:latest',
+        }
+        migrated, changed = vps.canonical_official_images(legacy)
+        self.assertTrue(changed)
+        self.assertEqual(migrated, {
+            'app': 'ghcr.io/dymini/drive:latest',
+            'document-preview': 'ghcr.io/dymini/drive-document-preview:v0.1.3',
+            'media-indexer': 'ghcr.io/dymini/drive-indexer:sha-abcdef1',
+            'smb': 'ghcr.io/dymini/drive-smb:latest',
+        })
+        self.assertEqual(legacy['app'], 'ghcr.io/vantanminh/my-drive:latest')
+
+        custom = {
+            'app': 'registry.example.com/team/drive:latest',
+            'document-preview': 'registry.example.com/team/drive-document-preview:latest',
+        }
+        migrated, changed = vps.canonical_official_images(custom)
+        self.assertFalse(changed)
+        self.assertEqual(migrated, custom)
+        self.assertEqual(
+            vps.canonical_official_image('ghcr.io/vantanminh/my-drive-custom:latest'),
+            'ghcr.io/vantanminh/my-drive-custom:latest',
+        )
+        self.assertEqual(
+            vps.canonical_official_image('ghcr.io/vantanminh/my-drivelocal:latest'),
+            'ghcr.io/vantanminh/my-drivelocal:latest',
+        )
+        pinned = 'ghcr.io/vantanminh/my-drive@sha256:' + 'a' * 64
+        self.assertEqual(vps.canonical_official_image(pinned), pinned)
 
     def test_validate_backup_settings_enforces_safe_paths_and_public_age_keys(self):
         parsed = vps.validate_backup_settings(
@@ -48,13 +83,28 @@ class VpsUpdaterTests(unittest.TestCase):
         vps.ensure_updater_compose(model)
         app = model['services']['app']
         self.assertEqual(app['environment']['MY_DRIVE_UPDATER_SOCKET'], '/run/my-drive-updater/updater.sock')
+        self.assertEqual(app['environment']['MY_DRIVE_IMAGE'], '${MY_DRIVE_IMAGE:-ghcr.io/dymini/drive:latest}')
         self.assertEqual(len(app['volumes']), 1)
         self.assertEqual(app['volumes'][0]['target'], '/run/my-drive-updater')
 
+    def test_ensure_updater_compose_migrates_legacy_image_fallback_only(self):
+        legacy = '${MY_DRIVE_IMAGE:-ghcr.io/vantanminh/my-drive:latest}'
+        model = {'services': {'app': {'environment': {'MY_DRIVE_IMAGE': legacy}, 'volumes': []}}}
+        vps.ensure_updater_compose(model)
+        self.assertEqual(
+            model['services']['app']['environment']['MY_DRIVE_IMAGE'],
+            '${MY_DRIVE_IMAGE:-ghcr.io/dymini/drive:latest}',
+        )
+
+        custom = '${MY_DRIVE_IMAGE:-registry.example.com/team/drive:latest}'
+        model = {'services': {'app': {'environment': {'MY_DRIVE_IMAGE': custom}, 'volumes': []}}}
+        vps.ensure_updater_compose(model)
+        self.assertEqual(model['services']['app']['environment']['MY_DRIVE_IMAGE'], custom)
+
     def test_updater_status_payload_omits_backup_requirement(self):
-        payload = vps._updater_status_payload({'config': {'images': {'app': 'ghcr.io/vantanminh/my-drive:latest'}}})
+        payload = vps._updater_status_payload({'config': {'images': {'app': 'ghcr.io/dymini/drive:latest'}}})
         self.assertTrue(payload['connected'])
-        self.assertEqual(payload['imageTrack'], 'ghcr.io/vantanminh/my-drive:latest')
+        self.assertEqual(payload['imageTrack'], 'ghcr.io/dymini/drive:latest')
         self.assertNotIn('backupConfigured', payload)
         self.assertNotIn('backupRootHint', payload)
 
@@ -151,7 +201,7 @@ class VpsUpdaterTests(unittest.TestCase):
         self.assertEqual(app_volume['target'], '/srv/my-drive/smb-view')
         self.assertEqual(smb_volume['source'], '${STORAGE_DATA_HDD}/.smb-view')
         self.assertEqual(smb_volume['target'], '/srv/view')
-        self.assertEqual(model['services']['smb']['image'], '${MY_DRIVE_SMB_IMAGE:-ghcr.io/vantanminh/my-drive-smb:latest}')
+        self.assertEqual(model['services']['smb']['image'], '${MY_DRIVE_SMB_IMAGE:-ghcr.io/dymini/drive-smb:latest}')
         self.assertNotIn('smb-view', model['volumes'])
         self.assertIsNone(vps.legacy_smb_view_volume_name(model))
         self.assertFalse(vps.ensure_smb_view_compose(model))
@@ -188,7 +238,7 @@ class VpsUpdaterTests(unittest.TestCase):
         }
         cmd, extra_nets = vps.build_rollout_docker_args(
             inspect,
-            'ghcr.io/vantanminh/my-drive:v0.1.11',
+            'ghcr.io/dymini/drive:v0.1.11',
             bind_overrides={'/srv/my-drive/smb-view': '/mnt/hdd/.smb-view'},
         )
         self.assertIn('--network-alias', cmd)
@@ -199,7 +249,7 @@ class VpsUpdaterTests(unittest.TestCase):
         self.assertNotIn('BOOTSTRAP_OWNER_PASSWORD=secret', cmd)
         self.assertIn('type=bind,source=/mnt/ssd,target=/srv/my-drive/previews,readonly', cmd)
         self.assertIn('type=bind,source=/mnt/hdd/.smb-view,target=/srv/my-drive/smb-view', cmd)
-        self.assertEqual(cmd[-1], 'ghcr.io/vantanminh/my-drive:v0.1.11')
+        self.assertEqual(cmd[-1], 'ghcr.io/dymini/drive:v0.1.11')
 
 
 if __name__ == '__main__':

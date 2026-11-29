@@ -38,6 +38,18 @@ class InstallerTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(ValueError):
                 self.config(**fields)
 
+    def test_validate_canonicalizes_legacy_official_image_track(self):
+        parsed = self.config(images={
+            'app': 'ghcr.io/vantanminh/my-drive:latest',
+            'document-preview': 'ghcr.io/vantanminh/my-drive-document-preview:latest',
+            'smb': 'ghcr.io/vantanminh/my-drive-smb:latest',
+        })
+        self.assertEqual(parsed['images'], {
+            'app': 'ghcr.io/dymini/drive:latest',
+            'document-preview': 'ghcr.io/dymini/drive-document-preview:latest',
+            'smb': 'ghcr.io/dymini/drive-smb:latest',
+        })
+
     def test_tls_aliases_from_wizard_answers(self):
         self.assertEqual(self.config(tls='unencrypted')['tls'], 'http')
         self.assertEqual(self.config(tls=' HTTPS ')['tls'], 'acme')

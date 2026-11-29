@@ -1835,7 +1835,7 @@ mod tests {
                         "phase": null,
                         "message": null,
                         "targetTag": null,
-                        "imageTrack": "ghcr.io/vantanminh/my-drive:latest"
+                        "imageTrack": "ghcr.io/dymini/drive:latest"
                     }))
                 }),
             )
@@ -1909,7 +1909,7 @@ mod tests {
                             "lanBind": "",
                             "myDriveService": "active",
                             "updaterService": "active",
-                            "imageTrack": "ghcr.io/vantanminh/my-drive:latest"
+                            "imageTrack": "ghcr.io/dymini/drive:latest"
                         },
                         "services": [{
                             "name": "my-drive-app-1",
@@ -1917,7 +1917,7 @@ mod tests {
                             "state": "running",
                             "health": "healthy",
                             "status": "Up 1 hour",
-                            "image": "ghcr.io/vantanminh/my-drive:latest",
+                            "image": "ghcr.io/dymini/drive:latest",
                             "runningFor": "1 hour ago"
                         }]
                     }))

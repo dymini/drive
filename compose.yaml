@@ -19,7 +19,7 @@ services:
       retries: 10
 
   app:
-    image: ${MY_DRIVE_IMAGE:-ghcr.io/vantanminh/my-drive:latest}
+    image: ${MY_DRIVE_IMAGE:-ghcr.io/dymini/drive:latest}
     pull_policy: missing
     restart: unless-stopped
     depends_on:
@@ -88,7 +88,7 @@ services:
       start_period: 30s
 
   document-preview:
-    image: ${MY_DRIVE_DOCUMENT_PREVIEW_IMAGE:-ghcr.io/vantanminh/my-drive-document-preview:latest}
+    image: ${MY_DRIVE_DOCUMENT_PREVIEW_IMAGE:-ghcr.io/dymini/drive-document-preview:latest}
     pull_policy: missing
     restart: unless-stopped
     init: true
@@ -140,7 +140,7 @@ services:
     pids_limit: 16
 
   media-indexer:
-    image: ${MY_DRIVE_INDEXER_IMAGE:-ghcr.io/vantanminh/my-drive-indexer:latest}
+    image: ${MY_DRIVE_INDEXER_IMAGE:-ghcr.io/dymini/drive-indexer:latest}
     pull_policy: missing
     restart: unless-stopped
     init: true
@@ -188,7 +188,7 @@ services:
     stop_grace_period: 30s
 
   smb:
-    image: ${MY_DRIVE_SMB_IMAGE:-ghcr.io/vantanminh/my-drive-smb:latest}
+    image: ${MY_DRIVE_SMB_IMAGE:-ghcr.io/dymini/drive-smb:latest}
     pull_policy: missing
     profiles:
       - smb

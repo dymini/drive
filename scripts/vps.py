@@ -31,6 +31,8 @@ ALLOWED_SERVICES = ('app', 'db', 'proxy', 'document-preview', 'media-indexer', '
 IFACE_RE = re.compile(r'^[a-zA-Z0-9._-]{1,20}$')
 PATH_RE = re.compile(r'/[A-Za-z0-9_./-]+')
 CLOUDFLARED_IMAGE = 'cloudflare/cloudflared:2026.10.0'
+OFFICIAL_IMAGE_PREFIX = 'ghcr.io/dymini/drive'
+LEGACY_OFFICIAL_IMAGE_PREFIX = 'ghcr.io/vantanminh/my-drive'
 IMAGE_RE = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._:/@-]+')
 RELEASE_TAG_RE = re.compile(r'^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$')
 AGE_RECIPIENT_RE = re.compile(r'^age1[a-z0-9]{10,124}$')
@@ -195,7 +197,7 @@ def validate(config):
         raise ValueError(f'images must be empty (local build), or define exactly {sorted(needed)} plus optional smb')
     if any(not isinstance(image, str) or not IMAGE_RE.fullmatch(image) for image in images.values()):
         raise ValueError('invalid image reference')
-    result['images'] = images
+    result['images'], _ = canonical_official_images(images)
     return result
 
 
@@ -239,6 +241,28 @@ def prebuilt_images(config, prefix, tag):
     if config['media_indexing']:
         images['media-indexer'] = f'{prefix}-indexer:{tag}'
     return images
+
+
+def canonical_official_image(ref):
+    """Map the pre-transfer official GHCR namespace to the current one."""
+    if not isinstance(ref, str) or not ref.startswith(LEGACY_OFFICIAL_IMAGE_PREFIX):
+        return ref
+    remainder = ref[len(LEGACY_OFFICIAL_IMAGE_PREFIX):]
+    if remainder.startswith(':'):
+        return OFFICIAL_IMAGE_PREFIX + remainder
+    for service_suffix in ('-document-preview', '-indexer-db-setup', '-indexer', '-smb'):
+        if remainder.startswith(service_suffix):
+            reference_suffix = remainder[len(service_suffix):]
+            if reference_suffix.startswith(':'):
+                return OFFICIAL_IMAGE_PREFIX + service_suffix + reference_suffix
+    return ref
+
+
+def canonical_official_images(images):
+    if not isinstance(images, dict):
+        return images, False
+    updated = {service: canonical_official_image(ref) for service, ref in images.items()}
+    return updated, updated != images
 
 
 def filesystem(path):
@@ -346,7 +370,7 @@ def ensure_smb_view_compose(model):
         if not isinstance(service, dict):
             continue
         if service_name == 'smb':
-            desired_image = '${MY_DRIVE_SMB_IMAGE:-ghcr.io/vantanminh/my-drive-smb:latest}'
+            desired_image = f'${{MY_DRIVE_SMB_IMAGE:-{OFFICIAL_IMAGE_PREFIX}-smb:latest}}'
             if service.get('image') != desired_image:
                 service['image'] = desired_image
                 changed = True
@@ -562,7 +586,10 @@ def ensure_updater_compose(model):
     app = model['services']['app']
     env = app.setdefault('environment', {})
     env.setdefault('MY_DRIVE_UPDATER_SOCKET', '/run/my-drive-updater/updater.sock')
-    env.setdefault('MY_DRIVE_IMAGE', '${MY_DRIVE_IMAGE:-ghcr.io/vantanminh/my-drive:latest}')
+    desired_image = f'${{MY_DRIVE_IMAGE:-{OFFICIAL_IMAGE_PREFIX}:latest}}'
+    legacy_image = f'${{MY_DRIVE_IMAGE:-{LEGACY_OFFICIAL_IMAGE_PREFIX}:latest}}'
+    if env.get('MY_DRIVE_IMAGE') in (None, legacy_image):
+        env['MY_DRIVE_IMAGE'] = desired_image
     volumes = app.setdefault('volumes', [])
     target = '/run/my-drive-updater'
     if not any(isinstance(v, dict) and v.get('target') == target for v in volumes):
@@ -2129,7 +2156,7 @@ def updater_serve():
                     if not state.get('config', {}).get('images'):
                         # Auto-initialize the official GHCR track so dashboard updates work even after local builds.
                         state['config']['images'] = prebuilt_images(
-                            state['config'], 'ghcr.io/vantanminh/my-drive', target_tag or 'latest'
+                            state['config'], OFFICIAL_IMAGE_PREFIX, target_tag or 'latest'
                         )
                         save(state)
                     started_at = datetime.now(timezone.utc).isoformat()
@@ -2199,7 +2226,7 @@ def main():
                        help='wizard address; default answers private LAN clients only. Use 127.0.0.1 + SSH tunnel on a VPS')
     setup.add_argument('--web-port', type=int, default=8090)
     setup.add_argument('--prebuilt', action='store_true', help='download CI-published images; never build locally')
-    setup.add_argument('--image-prefix', default='ghcr.io/vantanminh/my-drive')
+    setup.add_argument('--image-prefix', default=OFFICIAL_IMAGE_PREFIX)
     setup.add_argument('--image-tag', default='latest')
     for command in ('start', 'stop', 'status', 'check'):
         sub.add_parser(command)
@@ -2303,7 +2330,7 @@ def main():
                 base_images = dict(state['config']['images'])
                 candidate['images'] = apply_release_tag(base_images, args.tag) if args.tag else base_images
             elif args.tag:
-                candidate['images'] = prebuilt_images(candidate, 'ghcr.io/vantanminh/my-drive', args.tag)
+                candidate['images'] = prebuilt_images(candidate, OFFICIAL_IMAGE_PREFIX, args.tag)
             else:
                 raise ValueError('this installation has no registry update track; use --source, --images, or --tag')
             if candidate['images'] and 'smb' not in candidate['images']:

@@ -38,7 +38,7 @@ pub struct UpdateSettings {
 impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
-            github_repo: "vantanminh/my-drive".to_owned(),
+            github_repo: "dymini/drive".to_owned(),
             github_api_base_url: "https://api.github.com".to_owned(),
             updater_socket: default_updater_socket(),
             updater_url: None,
@@ -294,9 +294,9 @@ fn parse_update_settings(vars: &HashMap<String, String>) -> Result<UpdateSetting
             if !valid_github_repo(value) {
                 return Err(ConfigError::Invalid("MY_DRIVE_GITHUB_REPO"));
             }
-            value.to_owned()
+            canonical_github_repo(value).to_owned()
         }
-        None => "vantanminh/my-drive".to_owned(),
+        None => "dymini/drive".to_owned(),
     };
     let github_api_base_url = match nonempty(vars, "MY_DRIVE_GITHUB_API_URL") {
         Some(value) => validate_http_origin(value, "MY_DRIVE_GITHUB_API_URL")?,
@@ -321,6 +321,14 @@ fn parse_update_settings(vars: &HashMap<String, String>) -> Result<UpdateSetting
         updater_token,
         current_image,
     })
+}
+
+fn canonical_github_repo(value: &str) -> &str {
+    if value.eq_ignore_ascii_case("vantanminh/my-drive") {
+        "dymini/drive"
+    } else {
+        value
+    }
 }
 
 fn valid_github_repo(value: &str) -> bool {
@@ -857,7 +865,7 @@ mod tests {
     #[test]
     fn update_settings_validate_github_repo_and_updater_origins() {
         let defaults = Config::from_vars(&base_vars()).unwrap().update_settings;
-        assert_eq!(defaults.github_repo, "vantanminh/my-drive");
+        assert_eq!(defaults.github_repo, "dymini/drive");
         assert_eq!(defaults.github_api_base_url, "https://api.github.com");
 
         let mut custom = base_vars();
@@ -879,6 +887,19 @@ mod tests {
         assert_eq!(parsed.github_api_base_url, "http://127.0.0.1:4010");
         assert_eq!(parsed.updater_url.as_deref(), Some("http://localhost:8099"));
         assert!(parsed.updater_socket.is_none());
+
+        let mut legacy = base_vars();
+        legacy.insert(
+            "MY_DRIVE_GITHUB_REPO".to_owned(),
+            "vantanminh/my-drive".to_owned(),
+        );
+        assert_eq!(
+            Config::from_vars(&legacy)
+                .unwrap()
+                .update_settings
+                .github_repo,
+            "dymini/drive"
+        );
 
         for bad_repo in [
             "no-slash",

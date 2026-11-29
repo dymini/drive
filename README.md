@@ -10,7 +10,7 @@ On an Ubuntu **amd64** VPS, run this single command. No manual clone or build is
 needed; it downloads deployment files and pulls images built by GitHub CI/CD:
 
 ```bash
-sudo bash -c 'set -e; apt-get update; apt-get install -y ca-certificates curl; curl -fsSL https://raw.githubusercontent.com/vantanminh/my-drive/master/scripts/bootstrap.sh | bash'
+sudo bash -c 'set -e; apt-get update; apt-get install -y ca-certificates curl; curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/scripts/bootstrap.sh | bash'
 ```
 
 The installer opens a web setup wizard: on a home server open
@@ -33,9 +33,9 @@ alternative using `sudo bash scripts/install.sh` without `--prebuilt`.
 It supports a single-volume VPS with media indexing disabled, or separate
 storage/preview filesystems with indexing enabled. No author-owned cloud account
 or cloud account is required at runtime. You can also publish images from your
-own fork/registry. Run `sudo my-drive update` to pull the configured images,
-make an encrypted backup and verify the updated service; the first update asks
-where to store backups and for an age public recipient. See the complete
+own fork/registry. Run `sudo my-drive update` to pull the configured images
+and verify the updated service. Encrypted backups are configured separately
+with `sudo my-drive backup`. See the complete
 [Ubuntu installation and operations guide](docs/DEPLOY_UBUNTU.md) (Vietnamese),
 including backups, recovery and upgrades.
 
@@ -194,7 +194,7 @@ expiry, trashing a shared folder, or reaching `max_downloads` disables access.
 
 ## Windows Backup Client
 
-`clients/windows` is a native backup agent for this server. Download **MyDriveBackup-Setup.exe** from the [Windows Backup Client release](https://github.com/vantanminh/my-drive/releases/tag/windows-backup) and run it. The installer is per user, does not need administrator rights, and includes the .NET runtime. Windows SmartScreen may warn that the publisher is unknown because the file is not code-signed. On first launch the app asks for your server URL, opens `/device/authorize` in the browser, and stores the resulting tokens with Windows DPAPI. It does not embed a domain or the account password.
+`clients/windows` is a native backup agent for this server. Download **MyDriveBackup-Setup.exe** from the [Windows Backup Client release](https://github.com/dymini/drive/releases/tag/windows-backup) and run it. The installer is per user, does not need administrator rights, and includes the .NET runtime. Windows SmartScreen may warn that the publisher is unknown because the file is not code-signed. On first launch the app asks for your server URL, opens `/device/authorize` in the browser, and stores the resulting tokens with Windows DPAPI. It does not embed a domain or the account password.
 
 The client keeps a SQLite index of size, modified time, and SHA-256. Unchanged files are skipped. Content the server already stored is linked instead of uploaded. New bytes use the existing resumable upload API and continue from the last committed offset after a restart. Backup keeps running in the Windows service when the window is closed. Revoke a computer from **Account security → Backup devices**. The protocol is documented at `/docs/backup-client.md`.
 
@@ -209,7 +209,8 @@ tag such as `v1.2.3` publishes `v1.2.3` and `sha-<commit>` tags. Images are
 built for `linux/amd64` and published to GHCR as
 `ghcr.io/<owner>/<repository>`,
 `ghcr.io/<owner>/<repository>-document-preview`,
-`ghcr.io/<owner>/<repository>-indexer`, and
+`ghcr.io/<owner>/<repository>-indexer`,
+`ghcr.io/<owner>/<repository>-indexer-db-setup`, and
 `ghcr.io/<owner>/<repository>-smb`; the owner and repository come from
 GitHub and are lowercased for valid GHCR names. The workflow uses the
 repository-provided `GITHUB_TOKEN` and does not need a separate registry
@@ -227,9 +228,9 @@ Prepare the SSD and mounted HDD paths as described in
 you want to run. For the latest images from `master`, use:
 
 ```dotenv
-MY_DRIVE_IMAGE=ghcr.io/vantanminh/my-drive:latest
-MY_DRIVE_DOCUMENT_PREVIEW_IMAGE=ghcr.io/vantanminh/my-drive-document-preview:latest
-MY_DRIVE_INDEXER_IMAGE=ghcr.io/vantanminh/my-drive-indexer:latest
+MY_DRIVE_IMAGE=ghcr.io/dymini/drive:latest
+MY_DRIVE_DOCUMENT_PREVIEW_IMAGE=ghcr.io/dymini/drive-document-preview:latest
+MY_DRIVE_INDEXER_IMAGE=ghcr.io/dymini/drive-indexer:latest
 ```
 
 Pull and start it:
@@ -310,17 +311,17 @@ the stack. This keeps the Windows Docker Desktop path independent of physical
 HDD and SSD bind mounts:
 
 ```dotenv
-MY_DRIVE_IMAGE=ghcr.io/vantanminh/my-drive:sha-0beee84
-MY_DRIVE_DOCUMENT_PREVIEW_IMAGE=ghcr.io/vantanminh/my-drive-document-preview:sha-0beee84
-MY_DRIVE_INDEXER_IMAGE=ghcr.io/vantanminh/my-drive-indexer:sha-0beee84
-MY_DRIVE_INDEXER_DB_SETUP_IMAGE=ghcr.io/vantanminh/my-drive-indexer-db-setup:sha-0beee84
+MY_DRIVE_IMAGE=ghcr.io/dymini/drive:sha-77440d6
+MY_DRIVE_DOCUMENT_PREVIEW_IMAGE=ghcr.io/dymini/drive-document-preview:sha-77440d6
+MY_DRIVE_INDEXER_IMAGE=ghcr.io/dymini/drive-indexer:sha-77440d6
+MY_DRIVE_INDEXER_DB_SETUP_IMAGE=ghcr.io/dymini/drive-indexer-db-setup:sha-77440d6
 ```
 
 ```powershell
-docker pull ghcr.io/vantanminh/my-drive:sha-0beee84
-docker pull ghcr.io/vantanminh/my-drive-document-preview:sha-0beee84
-docker pull ghcr.io/vantanminh/my-drive-indexer:sha-0beee84
-docker pull ghcr.io/vantanminh/my-drive-indexer-db-setup:sha-0beee84
+docker pull ghcr.io/dymini/drive:sha-77440d6
+docker pull ghcr.io/dymini/drive-document-preview:sha-77440d6
+docker pull ghcr.io/dymini/drive-indexer:sha-77440d6
+docker pull ghcr.io/dymini/drive-indexer-db-setup:sha-77440d6
 docker compose --env-file .env.local -f compose.local.yaml up -d
 docker compose --env-file .env.local -f compose.local.yaml ps
 ```
@@ -349,7 +350,7 @@ inspect `docker compose ... ps` and `docker compose ... logs app media-indexer`.
 
 Repository visibility and GHCR package visibility are separate settings. If an
 anonymous `docker pull ghcr.io/...` returns `401 Unauthorized`, either set the
-three GHCR packages to Public in GitHub package settings or authenticate first:
+GHCR packages to Public in GitHub package settings or authenticate first:
 
 ```powershell
 docker login ghcr.io
@@ -424,7 +425,7 @@ environment file. Keep device matching enabled for both mounts.
 
 Users on the local network can mount their drive as a real SMB share (`\\<host>\drive`, e.g., mapped to `Z:` in Windows File Explorer) in addition to the built-in `/webdav/` endpoint. Because the folder hierarchy lives in PostgreSQL while files are stored by content key on the HDD, `app` materialises a symlink view when enabled by the owner. The shared view is bind-mounted at `.smb-view` inside `STORAGE_DATA_HDD`, so bytes written through SMB land on the HDD from the first write instead of accumulating in a Docker volume on the OS disk. The app then ingests stable files into the content-addressed object tree and replaces them with symlinks.
 
-1. Enable the optional `smb` Compose profile by adding `COMPOSE_PROFILES=smb` (and optionally `MY_DRIVE_SMB_IMAGE=ghcr.io/vantanminh/my-drive-smb:latest` / `SMB_PORT=445`) to `.env`, then run `docker compose pull smb` and `docker compose up -d`.
+1. Enable the optional `smb` Compose profile by adding `COMPOSE_PROFILES=smb` (and optionally `MY_DRIVE_SMB_IMAGE=ghcr.io/dymini/drive-smb:latest` / `SMB_PORT=445`) to `.env`, then run `docker compose pull smb` and `docker compose up -d`.
 2. Allow TCP port `445` (or `SMB_PORT`) in the host firewall **only for your private LAN**, never the public Internet (for example, `sudo ufw allow from 192.168.0.0/16 to any port 445 proto tcp`). Samba also enforces `hosts allow` for RFC 1918 / loopback / link-local / ULA ranges and `hosts deny = ALL`.
 3. In the web UI (**Network drive**), the owner turns on **Enable SMB network drive** and each user sets a dedicated **SMB password** (at least 12 characters).
 

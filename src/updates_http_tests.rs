@@ -63,19 +63,19 @@ async fn owner_can_check_configure_and_apply_system_updates() {
 
     let github_mock = Router::new()
         .route(
-            "/repos/vantanminh/my-drive/releases/latest",
+            "/repos/dymini/drive/releases/latest",
             get(|| async {
                 Json(json!({
                     "tag_name": "v9.9.9",
                     "target_commitish": "master",
                     "published_at": "2026-11-14T12:00:00Z",
-                    "html_url": "https://github.com/vantanminh/my-drive/releases/tag/v9.9.9",
+                    "html_url": "https://github.com/dymini/drive/releases/tag/v9.9.9",
                     "body": "Dashboard update release notes."
                 }))
             }),
         )
         .route(
-            "/repos/vantanminh/my-drive/git/ref/tags/v9.9.9",
+            "/repos/dymini/drive/git/ref/tags/v9.9.9",
             get(|| async {
                 Json(json!({
                     "object": { "type": "commit", "sha": "fedcba9876543210fedcba9876543210fedcba98" }
@@ -138,12 +138,12 @@ async fn owner_can_check_configure_and_apply_system_updates() {
         pool.clone(),
         temporary_storage.path(),
         UpdateSettings {
-            github_repo: "vantanminh/my-drive".to_owned(),
+            github_repo: "dymini/drive".to_owned(),
             github_api_base_url: format!("http://{github_addr}"),
             updater_socket: None,
             updater_url: Some(format!("http://{updater_addr}")),
             updater_token: None,
-            current_image: Some("ghcr.io/vantanminh/my-drive:latest".to_owned()),
+            current_image: Some("ghcr.io/dymini/drive:latest".to_owned()),
         },
     );
 

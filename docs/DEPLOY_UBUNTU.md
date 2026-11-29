@@ -29,7 +29,7 @@ Google Drive import chỉ hoạt động khi bạn chủ động cấu hình OAu
 Trên Ubuntu **amd64**, chạy:
 
 ```bash
-sudo bash -c 'set -e; apt-get update; apt-get install -y ca-certificates curl; curl -fsSL https://raw.githubusercontent.com/vantanminh/my-drive/master/scripts/bootstrap.sh | bash'
+sudo bash -c 'set -e; apt-get update; apt-get install -y ca-certificates curl; curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/scripts/bootstrap.sh | bash'
 ```
 
 Bootstrap tải Compose và scripts triển khai vào thư mục tạm, cài Docker,
@@ -97,7 +97,7 @@ fallback sang build tại VPS nếu pull thất bại.
 Để dùng fork hoặc release cụ thể, tải bootstrap thành file và truyền cấu hình:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/vantanminh/my-drive/master/scripts/bootstrap.sh -o /tmp/my-drive-bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/scripts/bootstrap.sh -o /tmp/my-drive-bootstrap.sh
 sudo env MY_DRIVE_REPOSITORY=your-name/my-drive MY_DRIVE_REF=v1.2.3 \
   MY_DRIVE_IMAGE_PREFIX=ghcr.io/your-name/my-drive MY_DRIVE_IMAGE_TAG=v1.2.3 \
   bash /tmp/my-drive-bootstrap.sh
@@ -113,7 +113,7 @@ Nếu muốn tự kiểm tra source rồi **chủ động build tại VPS**, dù
 ```bash
 sudo apt-get update
 sudo apt-get install -y git
-git clone https://github.com/vantanminh/my-drive.git
+git clone https://github.com/dymini/drive.git
 cd my-drive
 # Nếu đã có release mong muốn: git checkout <tag-hoặc-commit>
 sudo bash scripts/install.sh  # local build; không phải cách cài nhanh phía trên
@@ -187,9 +187,9 @@ Copy mẫu ra ngoài repo và đặt quyền riêng tư **trước khi** thêm m
 
 ```bash
 umask 077
-curl -fsSL https://raw.githubusercontent.com/vantanminh/my-drive/master/deploy/vps.example.json -o /tmp/my-drive-setup.json
+curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/deploy/vps.example.json -o /tmp/my-drive-setup.json
 nano /tmp/my-drive-setup.json
-curl -fsSL https://raw.githubusercontent.com/vantanminh/my-drive/master/scripts/bootstrap.sh -o /tmp/my-drive-bootstrap.sh
+curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/scripts/bootstrap.sh -o /tmp/my-drive-bootstrap.sh
 sudo bash /tmp/my-drive-bootstrap.sh --config /tmp/my-drive-setup.json
 rm /tmp/my-drive-setup.json
 ```
@@ -305,7 +305,7 @@ volume trên ổ hệ điều hành. Sau khi file ổn định, app ingest vào 
 thay file tạm bằng symlink.
 
 1. Bật profile `smb` trong `.env` bằng cách thêm `COMPOSE_PROFILES=smb` (và
-   `MY_DRIVE_SMB_IMAGE=ghcr.io/vantanminh/my-drive-smb:latest` nếu dùng image
+   `MY_DRIVE_SMB_IMAGE=ghcr.io/dymini/drive-smb:latest` nếu dùng image
    prebuilt từ GHCR; mặc định cổng `${SMB_PORT:-445}:445`), sau đó chạy
    `docker compose up -d` (hoặc `docker compose --profile smb up -d`).
 2. Chỉ mở cổng TCP `445` trong firewall cho dải mạng LAN tin cậy, tuyệt đối
@@ -406,6 +406,21 @@ Với bản cài dùng image registry (bao gồm bootstrap một lệnh), chạy
 ```bash
 sudo my-drive update
 ```
+
+Nếu máy được cài trước khi repository chuyển sang `dymini/drive`, trạng thái
+cũ có thể còn trỏ tới `ghcr.io/vantanminh/my-drive`. GHCR không chuyển hướng
+image namespace theo repository transfer, nên cần làm mới bộ script quản trị
+một lần rồi chạy update:
+
+```bash
+sudo bash -c 'set -e; apt-get update; apt-get install -y ca-certificates curl; curl -fsSL https://raw.githubusercontent.com/dymini/drive/master/scripts/bootstrap.sh | bash'
+sudo my-drive update
+```
+
+Updater mới chỉ đổi các image tag chính thức thuộc namespace legacy
+`ghcr.io/vantanminh/my-drive` sang namespace tương đương `ghcr.io/dymini/drive`;
+image từ registry riêng hoặc fork riêng được giữ nguyên. Reference ghim digest
+`@sha256:...` là pin immutable do operator chọn nên không bị tự động viết lại.
 
 VPS cài trước khi có chế độ một lệnh cần tải và chạy lại bootstrap từ release
 mới một lần để làm mới script quản trị trong `/opt/my-drive`; dùng cùng

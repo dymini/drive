@@ -9,7 +9,7 @@ source /etc/os-release
 [[ $(uname -m) == x86_64 ]] || {
     echo 'The published CI images currently support amd64 VPS only.' >&2; exit 1;
 }
-repository="${MY_DRIVE_REPOSITORY:-vantanminh/my-drive}"
+repository="${MY_DRIVE_REPOSITORY:-dymini/drive}"
 ref="${MY_DRIVE_REF:-master}"
 image_prefix="${MY_DRIVE_IMAGE_PREFIX:-ghcr.io/${repository,,}}"
 image_tag="${MY_DRIVE_IMAGE_TAG:-latest}"
