@@ -1,7 +1,7 @@
 #[test]
 fn embedded_migration_contains_the_metadata_and_security_schema() {
     let migrator = sqlx::migrate!("./migrations");
-    assert_eq!(migrator.iter().len(), 23);
+    assert_eq!(migrator.iter().len(), 24);
 
     let migration = include_str!("../migrations/0001_initial.sql");
     for table in [
@@ -119,4 +119,8 @@ fn embedded_migration_contains_the_metadata_and_security_schema() {
     assert!(photos_scope.contains("CREATE FUNCTION photos_entry_pairs"));
     assert!(photos_scope.contains("system_role = 'photos'"));
     assert!(photos_scope.contains("WITH RECURSIVE tree"));
+
+    let recovery = include_str!("../migrations/0024_media_index_recovery.sql");
+    assert!(recovery.contains("state = 'queued'"));
+    assert!(recovery.contains("recipe_version"));
 }
