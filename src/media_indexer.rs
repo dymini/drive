@@ -31,7 +31,21 @@ const INDEX_BREATHER: Duration = Duration::from_millis(1_500);
 const LEASE_SECONDS: i64 = 300;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ATTEMPTS: i32 = 5;
-const MAX_SOURCE_BYTES: i64 = 100 * 1024 * 1024;
+const MAX_IMAGE_SOURCE_BYTES: i64 = 256 * 1024 * 1024;
+const MAX_VIDEO_SOURCE_BYTES: i64 = 8 * 1024 * 1024 * 1024;
+const PROBE_SIZE: &str = "32M";
+const ANALYZE_DURATION: &str = "8M";
+const FFMPEG_MAX_ALLOC: &str = "536870912";
+const TRANSCODE_MIN_TIMEOUT: Duration = Duration::from_secs(600);
+const TRANSCODE_MAX_TIMEOUT: Duration = Duration::from_secs(7200);
+
+fn max_source_bytes(mime: &str) -> i64 {
+    if supports_video_mime(mime) {
+        MAX_VIDEO_SOURCE_BYTES
+    } else {
+        MAX_IMAGE_SOURCE_BYTES
+    }
+}
 const MAX_THUMBNAIL_BYTES: u64 = 24 * 1024 * 1024;
 const CARD_MAX_BYTES: usize = 512 * 1024;
 const VIEWER_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -532,6 +546,9 @@ async fn process_video_job(
         .await
         .map_err(|_| retryable("preview_storage_unavailable"))?;
 
+    if matches!(probe_video(input_path.path()).await, Ok(probe) if !probe.has_video_stream) {
+        return Err(unsupported("unsupported_format"));
+    }
     let frame = TempPath::create("png").map_err(|_| retryable("preview_storage_unavailable"))?;
     extract_video_frame(input_path.path(), frame.path())
         .await
@@ -1077,7 +1094,7 @@ async fn prepare_source(
     {
         return Err(permanent("input_missing"));
     }
-    if job.version_size_bytes > MAX_SOURCE_BYTES {
+    if job.version_size_bytes > max_source_bytes(mime) {
         return Err(unsupported("resource_limit"));
     }
     if !supports_image_mime(mime) && !supports_video_mime(mime) {
@@ -1091,19 +1108,25 @@ async fn prepare_source(
     let input_extension = media_extension(mime).ok_or_else(|| unsupported("unsupported_format"))?;
     let input_path =
         TempPath::create(input_extension).map_err(|_| retryable("preview_storage_unavailable"))?;
-    let (actual_size, checksum, prefix) =
-        copy_source(pool, storage, job, storage_key, input_path.path())
-            .await
-            .map_err(|error| match error {
-                WorkerError::Storage(StorageError::Io(error))
-                    if error.kind() == io::ErrorKind::NotFound =>
-                {
-                    permanent("input_missing")
-                }
-                WorkerError::SourceMismatch => permanent("input_missing"),
-                WorkerError::SourceTooLarge => unsupported("resource_limit"),
-                _ => retryable("preview_storage_unavailable"),
-            })?;
+    let (actual_size, checksum, prefix) = copy_source(
+        pool,
+        storage,
+        job,
+        storage_key,
+        input_path.path(),
+        u64::try_from(max_source_bytes(mime)).unwrap_or(u64::MAX),
+    )
+    .await
+    .map_err(|error| match error {
+        WorkerError::Storage(StorageError::Io(error))
+            if error.kind() == io::ErrorKind::NotFound =>
+        {
+            permanent("input_missing")
+        }
+        WorkerError::SourceMismatch => permanent("input_missing"),
+        WorkerError::SourceTooLarge => unsupported("resource_limit"),
+        _ => retryable("preview_storage_unavailable"),
+    })?;
     if actual_size != job.version_size_bytes as u64 {
         return Err(permanent("input_missing"));
     }
@@ -1213,13 +1236,12 @@ async fn copy_source(
     job: &ClaimedJob,
     storage_key: &str,
     destination: &Path,
+    max_bytes: u64,
 ) -> Result<(u64, String, Vec<u8>), WorkerError> {
     let mut source = storage.open_object(storage_key).await?;
     let source_metadata = source.metadata().await?;
-    if source_metadata.len() != job.version_size_bytes as u64
-        || source_metadata.len() > MAX_SOURCE_BYTES as u64
-    {
-        return Err(if source_metadata.len() > MAX_SOURCE_BYTES as u64 {
+    if source_metadata.len() != job.version_size_bytes as u64 || source_metadata.len() > max_bytes {
+        return Err(if source_metadata.len() > max_bytes {
             WorkerError::SourceTooLarge
         } else {
             WorkerError::SourceMismatch
@@ -1241,7 +1263,7 @@ async fn copy_source(
             break;
         }
         total = total.saturating_add(read as u64);
-        if total > MAX_SOURCE_BYTES as u64 {
+        if total > max_bytes {
             return Err(WorkerError::SourceTooLarge);
         }
         hasher.update(&buffer[..read]);
@@ -1388,11 +1410,11 @@ async fn thumbnail_to_png_with_ffmpeg(
             "-filter_complex_threads",
             "1",
             "-max_alloc",
-            "134217728",
+            FFMPEG_MAX_ALLOC,
             "-probesize",
-            "1M",
+            PROBE_SIZE,
             "-analyzeduration",
-            "2M",
+            ANALYZE_DURATION,
             "-i",
             input,
             "-map",
@@ -1420,39 +1442,53 @@ async fn thumbnail_to_png_with_ffmpeg(
     }
 }
 
-async fn extract_video_frame(input: &Path, output: &Path) -> Result<(), ToolError> {
+// Runs one ffmpeg single-frame extraction. Input seeking (`-ss` before `-i`)
+// is fast but follows container index hints that are often damaged in real
+// libraries; output seeking (`-ss` after `-i`) decodes forward from the start
+// and is frame-accurate at the cost of decode time.
+async fn ffmpeg_extract_frame(
+    input: &Path,
+    output: &Path,
+    seek_seconds: f64,
+    accurate_seek: bool,
+    scale_filter: &str,
+    rgb24: bool,
+) -> Result<(), ToolError> {
     let input = input.to_str().ok_or(ToolError::InvalidOutput)?;
     let output = output.to_str().ok_or(ToolError::InvalidOutput)?;
+    let seek = format!("{seek_seconds:.3}");
     let mut command = Command::new("ffmpeg");
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-threads",
+        "2",
+        "-filter_threads",
+        "1",
+        "-filter_complex_threads",
+        "1",
+        "-max_alloc",
+        FFMPEG_MAX_ALLOC,
+        "-probesize",
+        PROBE_SIZE,
+        "-analyzeduration",
+        ANALYZE_DURATION,
+    ]);
+    if !accurate_seek {
+        command.args(["-ss", &seek]);
+    }
+    command.args(["-i", input]);
+    if accurate_seek {
+        command.args(["-ss", &seek]);
+    }
+    command.args(["-map", "0:v:0", "-frames:v", "1", "-vf", scale_filter]);
+    if rgb24 {
+        command.args(["-pix_fmt", "rgb24"]);
+    }
+    command.args(["-f", "image2", "-y", output]);
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-probesize",
-            "1M",
-            "-analyzeduration",
-            "2M",
-            "-ss",
-            "0",
-            "-i",
-            input,
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=384:384:force_original_aspect_ratio=decrease",
-            "-threads:v",
-            "1",
-            "-f",
-            "image2",
-            "-y",
-            output,
-        ])
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1460,14 +1496,60 @@ async fn extract_video_frame(input: &Path, output: &Path) -> Result<(), ToolErro
         .await
         .map_err(|_| ToolError::TimedOut)?
         .map_err(|_| ToolError::Failed)?;
-    if result.success() {
+    if !result.success() {
+        return Err(ToolError::Failed);
+    }
+    // ffmpeg exits zero even when no frame was ever decoded, so require a
+    // non-empty output before accepting the attempt.
+    let wrote_output = tokio_fs::metadata(output)
+        .await
+        .map(|metadata| metadata.len() > 0)
+        .unwrap_or(false);
+    if wrote_output {
         Ok(())
     } else {
         Err(ToolError::Failed)
     }
 }
 
+async fn extract_video_frame(input: &Path, output: &Path) -> Result<(), ToolError> {
+    // Prefer the opening frame, then walk slightly into the video. Damaged
+    // opening GOPs and broken container indexes are common in camera files,
+    // so each seek retries with accurate decoding before giving up.
+    const POSTER_SCALE: &str = "scale=384:384:force_original_aspect_ratio=decrease";
+    let mut first_error = None;
+    for seek in [0.0_f64, 1.0, 3.0] {
+        for accurate in [false, true] {
+            match ffmpeg_extract_frame(input, output, seek, accurate, POSTER_SCALE, false).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+    }
+    Err(first_error.unwrap_or(ToolError::Failed))
+}
+
 async fn transcode_video_preview(input: &Path, output: &Path) -> Result<(), ToolError> {
+    let probe = probe_video(input).await?;
+    if !probe.has_video_stream {
+        // Audio-only MP4/MOV containers (voice memos, music) sniff as video
+        // but can never produce a browser preview.
+        return Err(ToolError::UnsupportedFormat);
+    }
+    // Long videos legitimately need longer than a fixed two-minute budget:
+    // scale the timeout with the clip duration, bounded so a hung encode
+    // cannot block the singleton worker forever.
+    let timeout_budget = probe
+        .duration
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .map(|duration| {
+            TRANSCODE_MIN_TIMEOUT
+                .max(Duration::from_secs_f64(duration * 3.0))
+                .min(TRANSCODE_MAX_TIMEOUT)
+        })
+        .unwrap_or(TRANSCODE_MIN_TIMEOUT);
     let input = input.to_str().ok_or(ToolError::InvalidOutput)?;
     let output = output.to_str().ok_or(ToolError::InvalidOutput)?;
     let mut command = Command::new("ffmpeg");
@@ -1478,17 +1560,17 @@ async fn transcode_video_preview(input: &Path, output: &Path) -> Result<(), Tool
             "error",
             "-nostdin",
             "-threads",
-            "1",
+            "2",
             "-filter_threads",
-            "1",
+            "2",
             "-filter_complex_threads",
-            "1",
+            "2",
             "-max_alloc",
-            "134217728",
+            FFMPEG_MAX_ALLOC,
             "-probesize",
-            "1M",
+            PROBE_SIZE,
             "-analyzeduration",
-            "2M",
+            ANALYZE_DURATION,
             "-i",
             input,
             "-map",
@@ -1531,7 +1613,7 @@ async fn transcode_video_preview(input: &Path, output: &Path) -> Result<(), Tool
         .kill_on_drop(true)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let result = timeout(TOOL_TIMEOUT, command.status())
+    let result = timeout(timeout_budget, command.status())
         .await
         .map_err(|_| ToolError::TimedOut)?
         .map_err(|_| ToolError::Failed)?;
@@ -1540,6 +1622,61 @@ async fn transcode_video_preview(input: &Path, output: &Path) -> Result<(), Tool
     } else {
         Err(ToolError::Failed)
     }
+}
+
+struct VideoProbe {
+    duration: Option<f64>,
+    has_video_stream: bool,
+}
+
+async fn probe_video(input: &Path) -> Result<VideoProbe, ToolError> {
+    let input = input.to_str().ok_or(ToolError::InvalidOutput)?;
+    let output = timeout(
+        TOOL_TIMEOUT.min(Duration::from_secs(30)),
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-probesize",
+                PROBE_SIZE,
+                "-analyzeduration",
+                ANALYZE_DURATION,
+                "-show_entries",
+                "format=duration:stream=codec_type",
+                "-of",
+                "json",
+                input,
+            ])
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| ToolError::TimedOut)?
+    .map_err(|_| ToolError::Failed)?;
+    if !output.status.success() {
+        return Err(ToolError::Failed);
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| ToolError::Failed)?;
+    let duration = parsed
+        .get("format")
+        .and_then(|format| format.get("duration"))
+        .and_then(|value| value.as_str())
+        .and_then(|value| value.parse::<f64>().ok());
+    let has_video_stream = parsed
+        .get("streams")
+        .and_then(|streams| streams.as_array())
+        .is_some_and(|streams| {
+            streams.iter().any(|stream| {
+                stream.get("codec_type").and_then(|kind| kind.as_str()) == Some("video")
+            })
+        });
+    Ok(VideoProbe {
+        duration,
+        has_video_stream,
+    })
 }
 
 fn face_seek_points(duration: Option<f64>) -> Vec<f64> {
@@ -1560,44 +1697,19 @@ fn face_seek_points(duration: Option<f64>) -> Vec<f64> {
     ]
 }
 
-async fn video_face_seek_points(input: &Path) -> Vec<f64> {
-    let Some(input) = input.to_str() else {
-        return vec![0.0];
-    };
-    let output = timeout(
-        TOOL_TIMEOUT.min(Duration::from_secs(15)),
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                input,
-            ])
-            .kill_on_drop(true)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await;
-    let duration = output
-        .ok()
-        .and_then(Result::ok)
-        .filter(|result| result.status.success())
-        .and_then(|result| String::from_utf8(result.stdout).ok())
-        .and_then(|value| value.trim().parse::<f64>().ok());
-    face_seek_points(duration)
-}
-
 async fn extract_face_frames(
     input: &Path,
     mime: &str,
     job_id: i64,
 ) -> Result<Vec<Vec<u8>>, JobFailure> {
     let seek_points = if supports_video_mime(mime) {
-        video_face_seek_points(input).await
+        match probe_video(input).await {
+            Ok(probe) if !probe.has_video_stream => {
+                return Err(map_face_tool_error(ToolError::UnsupportedFormat));
+            }
+            Ok(probe) => face_seek_points(probe.duration),
+            Err(_) => vec![0.0],
+        }
     } else {
         vec![0.0]
     };
@@ -1632,56 +1744,18 @@ async fn extract_rgb_frame(
     output: &Path,
     seek_seconds: f64,
 ) -> Result<(), ToolError> {
-    let input = input.to_str().ok_or(ToolError::InvalidOutput)?;
-    let output = output.to_str().ok_or(ToolError::InvalidOutput)?;
-    let seek = format!("{seek_seconds:.3}");
-    let mut command = Command::new("ffmpeg");
-    command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-filter_threads",
-            "1",
-            "-filter_complex_threads",
-            "1",
-            "-max_alloc",
-            "134217728",
-            "-probesize",
-            "1M",
-            "-analyzeduration",
-            "2M",
-            "-ss",
-            &seek,
-            "-i",
-            input,
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=1280:1280:force_original_aspect_ratio=decrease,format=rgb24",
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "image2",
-            "-y",
-            output,
-        ])
-        .kill_on_drop(true)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let result = timeout(TOOL_TIMEOUT, command.status())
-        .await
-        .map_err(|_| ToolError::TimedOut)?
-        .map_err(|_| ToolError::Failed)?;
-    if result.success() {
-        Ok(())
-    } else {
-        Err(ToolError::Failed)
+    const FACE_SCALE: &str = "scale=1280:1280:force_original_aspect_ratio=decrease,format=rgb24";
+    match ffmpeg_extract_frame(input, output, seek_seconds, false, FACE_SCALE, true).await {
+        Ok(()) => Ok(()),
+        Err(fast_error) => {
+            if seek_seconds <= 0.0 {
+                return Err(fast_error);
+            }
+            // Input seeking follows the container index; when that index is
+            // damaged the fast seek yields nothing. Accurate decoding costs
+            // time but rescues those files.
+            ffmpeg_extract_frame(input, output, seek_seconds, true, FACE_SCALE, true).await
+        }
     }
 }
 
@@ -1724,11 +1798,13 @@ enum ToolError {
     Failed,
     InvalidOutput,
     ResourceLimit,
+    UnsupportedFormat,
 }
 
 fn map_decode_tool_error(error: ToolError) -> JobFailure {
     match error {
         ToolError::TimedOut | ToolError::ResourceLimit => unsupported("resource_limit"),
+        ToolError::UnsupportedFormat => unsupported("unsupported_format"),
         ToolError::Failed | ToolError::InvalidOutput => permanent("decode_failed"),
     }
 }
@@ -1736,6 +1812,7 @@ fn map_decode_tool_error(error: ToolError) -> JobFailure {
 fn map_face_tool_error(error: ToolError) -> JobFailure {
     match error {
         ToolError::TimedOut | ToolError::ResourceLimit => unsupported("resource_limit"),
+        ToolError::UnsupportedFormat => unsupported("unsupported_format"),
         ToolError::Failed | ToolError::InvalidOutput => permanent("decode_failed"),
     }
 }
