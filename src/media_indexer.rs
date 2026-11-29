@@ -2631,7 +2631,10 @@ mod tests {
 
         let restricted_url = database_url
             .split_once("://")
-            .map(|(scheme, rest)| format!("{scheme}://media_indexer:fixture-only@{rest}"))
+            .map(|(scheme, rest)| {
+                let host = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+                format!("{scheme}://media_indexer:fixture-only@{host}")
+            })
             .expect("database url without credentials");
         let restricted = PgPoolOptions::new()
             .max_connections(1)
