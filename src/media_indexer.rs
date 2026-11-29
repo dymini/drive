@@ -2185,8 +2185,9 @@ fn retryable(code: &'static str) -> JobFailure {
 mod tests {
     use super::{
         ClusterCentroid, FACE_INDEX_RECIPE_VERSION, FACE_MATCH_THRESHOLD, backfill_batch,
-        claim_one, cluster_merge_plan, face_seek_points, matches_magic, matching_cluster,
-        record_failure, retryable, run_once, supports_ffmpeg_image_mime, supports_image_mime,
+        claim_one, cluster_merge_plan, face_seek_points, fail_exhausted_leases, matches_magic,
+        matching_cluster, record_failure, retryable, run_once, supports_ffmpeg_image_mime,
+        supports_image_mime,
         supports_video_mime, validate_metadata_free_webp,
     };
     use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -2512,6 +2513,147 @@ mod tests {
         let length = u32::try_from(bytes.len() - 8).unwrap();
         bytes[4..8].copy_from_slice(&length.to_le_bytes());
         assert_eq!(validate_metadata_free_webp(&bytes, 100), Ok((32, 16)));
+    }
+
+    // Applies the production indexer role grants extracted verbatim from
+    // docker/setup-indexer-role.sh, then runs every worker-pass maintenance
+    // statement through a connection using that restricted role. This is the
+    // regression test for the production outage where the indexer role could
+    // not delete out-of-scope queue rows or execute the photos scope
+    // functions, killing every worker pass. Keep the extraction logic
+    // working when editing the setup script.
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in TEST_DATABASE_URL"]
+    async fn worker_pass_statements_satisfy_the_restricted_indexer_role_grants() {
+        let database_url = std::env::var("TEST_DATABASE_URL")
+            .expect("set TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&database_url)
+            .await
+            .expect("connect to disposable PostgreSQL");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("apply migrations");
+
+        // Roles are cluster-global and grants make them expensive to drop, so
+        // repeated runs against the same disposable database reuse them.
+        sqlx::query(
+            "DO $$ BEGIN \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'media_indexer') THEN \
+                     CREATE ROLE media_indexer WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE \
+                     NOINHERIT PASSWORD 'fixture-only'; \
+                 END IF; \
+                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'media_indexer_writer') THEN \
+                     CREATE ROLE media_indexer_writer WITH NOLOGIN; \
+                 END IF; \
+             END $$",
+        )
+        .execute(&pool)
+        .await
+        .expect("create indexer roles");
+
+        let setup_script = include_str!("../docker/setup-indexer-role.sh");
+        let mut grants = 0usize;
+        let mut statement = String::new();
+        let mut collecting = false;
+        for line in setup_script.lines() {
+            let trimmed = line.trim_end();
+            if !collecting && trimmed.starts_with("GRANT ") {
+                collecting = true;
+            }
+            if collecting {
+                statement.push_str(trimmed);
+                statement.push(' ');
+                if trimmed.ends_with(';') {
+                    let sql = statement.trim().to_string();
+                    statement.clear();
+                    collecting = false;
+                    // psql variable expansions and the script-created upsert
+                    // function cannot be replayed verbatim here; the derivative
+                    // write path is exercised separately through the app role.
+                    if sql.contains(":\"") || sql.contains("media_indexer_upsert_derivative") {
+                        continue;
+                    }
+                    sqlx::query(&sql)
+                        .execute(&pool)
+                        .await
+                        .unwrap_or_else(|error| panic!("apply production grant {sql}: {error}"));
+                    grants += 1;
+                }
+            }
+        }
+        assert!(grants >= 15, "expected most production grants, got {grants}");
+
+        let owner_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, role) \
+             VALUES ($1, $2, 'test-only-hash', 'owner')",
+        )
+        .bind(owner_id)
+        .bind(format!("grants-{owner_id}@example.test"))
+        .execute(&pool)
+        .await
+        .expect("insert owner");
+        let photos_root = insert_photos_root(&pool, owner_id).await;
+        let in_scope = insert_backfill_file(
+            &pool,
+            owner_id,
+            Some(photos_root),
+            "in-scope",
+            "image/png",
+            "ready",
+            false,
+        )
+        .await;
+        let out_of_scope =
+            insert_backfill_file(&pool, owner_id, None, "out-of-scope", "image/png", "ready", false)
+                .await;
+        sqlx::query(
+            "INSERT INTO media_index_jobs (file_version_id, task, recipe_version, state) \
+             VALUES ($1, 'image_preview', 1, 'queued'), ($2, 'image_preview', 1, 'queued')",
+        )
+        .bind(in_scope.1)
+        .bind(out_of_scope.1)
+        .execute(&pool)
+        .await
+        .expect("insert queue rows");
+
+        let restricted_url = database_url
+            .split_once("://")
+            .map(|(scheme, rest)| format!("{scheme}://media_indexer:fixture-only@{rest}"))
+            .expect("database url without credentials");
+        let restricted = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&restricted_url)
+            .await
+            .expect("connect as restricted indexer role");
+
+        backfill_batch(&restricted)
+            .await
+            .expect("backfill must satisfy the production indexer grants");
+        fail_exhausted_leases(&restricted)
+            .await
+            .expect("lease reaper must satisfy the production indexer grants");
+
+        // The out-of-scope queue row is purged, the in-scope row survives.
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1",
+        )
+        .bind(out_of_scope.1)
+        .fetch_one(&pool)
+        .await
+        .expect("count out-of-scope rows");
+        assert_eq!(remaining, 0, "out-of-scope job must be purged");
+        let surviving: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1",
+        )
+        .bind(in_scope.1)
+        .fetch_one(&pool)
+        .await
+        .expect("count in-scope rows");
+        assert!(surviving >= 1, "in-scope job must survive the purge");
     }
 
     #[tokio::test]

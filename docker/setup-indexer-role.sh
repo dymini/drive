@@ -40,7 +40,17 @@ GRANT INSERT (file_version_id, task, recipe_version)
 GRANT UPDATE (state, attempts, available_at, lease_expires_at, current_stage,
               processed_bytes, error_code, last_error_at, updated_at, completed_at)
     ON media_index_jobs TO media_indexer;
+-- The worker purges queued jobs whose files leave the Photos scope and the
+-- face rescan clears superseded rows, so queue deletion is part of the
+-- indexer contract rather than an admin-only operation.
+GRANT DELETE ON media_index_jobs TO media_indexer;
 GRANT USAGE, SELECT ON SEQUENCE media_index_jobs_id_seq TO media_indexer;
+
+-- Photos scoping is enforced inside the worker queries through these
+-- security-definer functions; migrations revoke PUBLIC execute, so the
+-- indexer role needs an explicit grant.
+GRANT EXECUTE ON FUNCTION public.photos_entry_ids(UUID) TO media_indexer;
+GRANT EXECUTE ON FUNCTION public.photos_entry_pairs() TO media_indexer;
 
 GRANT SELECT (id, file_id, storage_object_id, size_bytes, created_at)
     ON file_versions TO media_indexer;
