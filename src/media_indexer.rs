@@ -2187,8 +2187,7 @@ mod tests {
         ClusterCentroid, FACE_INDEX_RECIPE_VERSION, FACE_MATCH_THRESHOLD, backfill_batch,
         claim_one, cluster_merge_plan, face_seek_points, fail_exhausted_leases, matches_magic,
         matching_cluster, record_failure, retryable, run_once, supports_ffmpeg_image_mime,
-        supports_image_mime,
-        supports_video_mime, validate_metadata_free_webp,
+        supports_image_mime, supports_video_mime, validate_metadata_free_webp,
     };
     use sqlx::{PgPool, postgres::PgPoolOptions};
     use std::net::SocketAddr;
@@ -2584,7 +2583,10 @@ mod tests {
                 }
             }
         }
-        assert!(grants >= 15, "expected most production grants, got {grants}");
+        assert!(
+            grants >= 15,
+            "expected most production grants, got {grants}"
+        );
 
         let owner_id = Uuid::new_v4();
         sqlx::query(
@@ -2607,9 +2609,16 @@ mod tests {
             false,
         )
         .await;
-        let out_of_scope =
-            insert_backfill_file(&pool, owner_id, None, "out-of-scope", "image/png", "ready", false)
-                .await;
+        let out_of_scope = insert_backfill_file(
+            &pool,
+            owner_id,
+            None,
+            "out-of-scope",
+            "image/png",
+            "ready",
+            false,
+        )
+        .await;
         sqlx::query(
             "INSERT INTO media_index_jobs (file_version_id, task, recipe_version, state) \
              VALUES ($1, 'image_preview', 1, 'queued'), ($2, 'image_preview', 1, 'queued')",
@@ -2638,21 +2647,19 @@ mod tests {
             .expect("lease reaper must satisfy the production indexer grants");
 
         // The out-of-scope queue row is purged, the in-scope row survives.
-        let remaining: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1",
-        )
-        .bind(out_of_scope.1)
-        .fetch_one(&pool)
-        .await
-        .expect("count out-of-scope rows");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1")
+                .bind(out_of_scope.1)
+                .fetch_one(&pool)
+                .await
+                .expect("count out-of-scope rows");
         assert_eq!(remaining, 0, "out-of-scope job must be purged");
-        let surviving: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1",
-        )
-        .bind(in_scope.1)
-        .fetch_one(&pool)
-        .await
-        .expect("count in-scope rows");
+        let surviving: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM media_index_jobs WHERE file_version_id = $1")
+                .bind(in_scope.1)
+                .fetch_one(&pool)
+                .await
+                .expect("count in-scope rows");
         assert!(surviving >= 1, "in-scope job must survive the purge");
     }
 
