@@ -175,9 +175,13 @@ services:
         target: /srv/my-drive/previews
         bind:
           create_host_path: false
+      - type: bind
+        source: /opt/my-drive/indexer-scratch
+        target: /tmp
+        bind:
+          create_host_path: true
     read_only: true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,size=256m,mode=1777
+    tmpfs: []
     cap_drop:
       - ALL
     security_opt:

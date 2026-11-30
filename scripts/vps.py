@@ -358,6 +358,33 @@ def ensure_smb_view_directory(config):
     return path
 
 
+def ensure_indexer_scratch_compose(model):
+    """Move the media indexer scratch space off the small tmpfs.
+
+    Video sources up to several gigabytes are copied into the container /tmp
+    before decoding, so the original 256MB tmpfs turned every large video
+    into a storage failure. A disk-backed bind mount sized by the host disk
+    is required; the installer owns the scratch directory lifecycle.
+    """
+    indexer = model['services'].get('media-indexer')
+    if not isinstance(indexer, dict):
+        return model
+    tmpfs = indexer.get('tmpfs')
+    if isinstance(tmpfs, list):
+        indexer['tmpfs'] = [entry for entry in tmpfs if not str(entry).startswith('/tmp')]
+    volumes = list(indexer.get('volumes') or [])
+    scratch = {
+        'type': 'bind',
+        'source': '/opt/my-drive/indexer-scratch',
+        'target': '/tmp',
+        'bind': {'create_host_path': True},
+    }
+    if not any(isinstance(volume, dict) and volume.get('target') == '/tmp' for volume in volumes):
+        volumes.append(scratch)
+    indexer['volumes'] = volumes
+    return model
+
+
 def ensure_smb_view_compose(model):
     """Put SMB's temporary write view on the same HDD filesystem as object storage."""
     changed = False
@@ -2356,6 +2383,7 @@ def main():
             ensure_lan_compose(model, candidate)
             ensure_lan_tls_compose(model, candidate)
             ensure_smb_view_compose(model)
+            ensure_indexer_scratch_compose(model)
             after_compose = json.dumps(model, indent=2) + '\n'
             compose_changed = after_compose != before_compose
             if compose_changed:

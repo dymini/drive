@@ -161,6 +161,19 @@ pub async fn run_media_indexer() -> anyhow::Result<()> {
         .await
         .context("connect media indexer to PostgreSQL")?;
     drop(config);
+    // Scratch files are written to a disk-backed /tmp that survives container
+    // restarts, so clean up anything leaked by a previously killed worker.
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("my-drive-media-"))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
     media_indexer::run_worker(pool, storage, previews).await;
     Ok(())
 }

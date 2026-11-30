@@ -1117,15 +1117,23 @@ async fn prepare_source(
         u64::try_from(max_source_bytes(mime)).unwrap_or(u64::MAX),
     )
     .await
-    .map_err(|error| match error {
-        WorkerError::Storage(StorageError::Io(error))
-            if error.kind() == io::ErrorKind::NotFound =>
-        {
-            permanent("input_missing")
+    .map_err(|error| {
+        tracing::warn!(
+            job_id = job.id,
+            task = %job.task,
+            error = %error,
+            "media source copy failed"
+        );
+        match error {
+            WorkerError::Storage(StorageError::Io(error))
+                if error.kind() == io::ErrorKind::NotFound =>
+            {
+                permanent("input_missing")
+            }
+            WorkerError::SourceMismatch => permanent("input_missing"),
+            WorkerError::SourceTooLarge => unsupported("resource_limit"),
+            _ => retryable("preview_storage_unavailable"),
         }
-        WorkerError::SourceMismatch => permanent("input_missing"),
-        WorkerError::SourceTooLarge => unsupported("resource_limit"),
-        _ => retryable("preview_storage_unavailable"),
     })?;
     if actual_size != job.version_size_bytes as u64 {
         return Err(permanent("input_missing"));
